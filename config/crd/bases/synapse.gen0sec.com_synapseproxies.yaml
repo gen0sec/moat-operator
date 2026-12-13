@@ -1010,6 +1010,14 @@ spec:
                     - Required
                     - "Off"
                     type: string
+                  routes:
+                    description: |-
+                      Routes also checks every change to the routes the proxy is given from
+                      its Ingresses and Gateways, with the same policy, before the routes
+                      reach the proxy's pods. Only a SynapseProxy reads it. A routes change
+                      then takes a few seconds longer to apply, and a pod that checks it
+                      mounts the sticky signing key when the routes use sticky sessions.
+                    type: boolean
                 type: object
               excludeTags:
                 description: ExcludeTags drop the rules with a matching tag. Same
@@ -2456,6 +2464,31 @@ spec:
                 description: Replicas is the number of proxy pods.
                 format: int32
                 type: integer
+              routesCheck:
+                description: |-
+                  RoutesCheck is the last finished check of a routes change. It is only
+                  set while spec.configCheck.routes is true.
+                properties:
+                  hash:
+                    description: |-
+                      Hash identifies what was checked: the image and the routes. A result
+                      holds only for it.
+                    type: string
+                  message:
+                    description: Message is what Synapse said when it refused the
+                      routes.
+                    type: string
+                  result:
+                    description: Result is what the check concluded.
+                    enum:
+                    - Passed
+                    - Failed
+                    - NotRun
+                    type: string
+                required:
+                - hash
+                - result
+                type: object
               selector:
                 description: |-
                   Selector is the label selector of the proxy pods, in the string form
