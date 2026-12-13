@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,6 +30,9 @@ import (
 
 const (
 	proxyPartCheck = "check"
+	// proxyPartRoutesCheck is the scope of the checks of a routes file. A
+	// proxy has one check of each scope at a time.
+	proxyPartRoutesCheck = "routes-check"
 	// checkForLabel names the proxy a check belongs to. It is not proxyLabel:
 	// the workload's selector and Service select on that one.
 	checkForLabel = "synapse.gen0sec.com/check-for"
@@ -59,6 +64,8 @@ type checkInput struct {
 	// its kind.
 	Owner client.Object
 	Kind  string
+	// Part is the scope of the check, which is proxyPartCheck when empty.
+	Part  string
 	Image string
 	// ConfigHash is what the check is valid for, besides the image.
 	ConfigHash string
@@ -102,6 +109,23 @@ type checkInput struct {
 	CompanionMountPath string
 }
 
+// CheckJobSelector selects the Jobs of every check scope: the operator's
+// cache of Jobs holds those and no others.
+func CheckJobSelector() labels.Selector {
+	req, err := labels.NewRequirement(proxyPartLabel, selection.In, []string{proxyPartCheck, proxyPartRoutesCheck})
+	if err != nil {
+		panic(err)
+	}
+	return labels.NewSelector().Add(*req)
+}
+
+func (in checkInput) part() string {
+	if in.Part == "" {
+		return proxyPartCheck
+	}
+	return in.Part
+}
+
 // Key identifies a check. A check is valid for one image and one config.
 func (in checkInput) Key() string {
 	sum := sha256.New()
@@ -121,6 +145,9 @@ func checkName(in checkInput) string {
 		id = hex.EncodeToString(sum[:])
 	}
 	suffix := "-chk-" + id[:8]
+	if in.part() == proxyPartRoutesCheck {
+		suffix = "-rchk-" + id[:8]
+	}
 	name := in.Owner.GetName()
 	if over := len(name) + len(suffix) - 63; over > 0 {
 		name = name[:len(name)-over]
@@ -133,7 +160,7 @@ func checkName(in checkInput) string {
 func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	name := checkName(in)
 	podLabels := map[string]string{
-		proxyPartLabel:                 proxyPartCheck,
+		proxyPartLabel:                 in.part(),
 		checkForLabel:                  in.Owner.GetName(),
 		"app.kubernetes.io/managed-by": "synapse-operator",
 	}
@@ -491,7 +518,7 @@ func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, comp
 	// One that an older check of this owner left goes, and the next pass
 	// makes ours.
 	ref := metav1.GetControllerOf(existing)
-	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == proxyPartCheck &&
+	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == companion.GetLabels()[proxyPartLabel] &&
 		existing.GetLabels()[checkForLabel] == companion.GetLabels()[checkForLabel] {
 		return "", client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
 	}
@@ -543,7 +570,7 @@ func companionHash(o client.Object) string {
 func (c *jobChecker) dropOlder(ctx context.Context, in checkInput, keep string) error {
 	jobs := &batchv1.JobList{}
 	if err := c.Client.List(ctx, jobs, client.InNamespace(in.Owner.GetNamespace()),
-		client.MatchingLabels{proxyPartLabel: proxyPartCheck, checkForLabel: in.Owner.GetName()}); err != nil {
+		client.MatchingLabels{proxyPartLabel: in.part(), checkForLabel: in.Owner.GetName()}); err != nil {
 		return err
 	}
 	for i := range jobs.Items {
