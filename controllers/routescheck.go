@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
-	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -88,7 +87,7 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 	}
 	if c.Sticky {
 		in.Volumes = append(in.Volumes, corev1.Volume{Name: "sticky-key", VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: proxyStickyKeyName(p), DefaultMode: kptr.To(int32(0o400))},
+			Secret: &corev1.SecretVolumeSource{SecretName: proxyStickyKeyName(p)},
 		}})
 		in.Mounts = append(in.Mounts, corev1.VolumeMount{Name: "sticky-key", MountPath: proxyStickyDir, ReadOnly: true})
 	}
@@ -133,6 +132,12 @@ func (g *routesGate) unchecked(why string) (bool, error) {
 // hold keeps the candidate back for a reason that is no verdict on it, and
 // says so once.
 func (g *routesGate) hold(hash, reason, message string, requeue time.Duration, warn bool) (bool, error) {
+	if prior := g.proxy.Status.RoutesCheck; prior != nil && prior.Result == synapsev1alpha1.ConfigCheckFailed && prior.Hash == hash {
+		// The refusal of this very candidate still stands, and is what the
+		// status says; a hold must not make it checked again.
+		g.Held, g.Requeue = true, requeue
+		return true, nil
+	}
 	rc := &synapsev1alpha1.RoutesCheckStatus{Hash: hash, Reason: reason, Message: message}
 	if prior := g.proxy.Status.RoutesCheck; warn && (prior == nil || prior.Result != "" || prior.Hash != hash || prior.Reason != reason || prior.Message != message) {
 		g.warn(reason, "the routes were held back: %s", message)
@@ -153,35 +158,51 @@ func configSecretName(d *appsv1.Deployment) string {
 	return ""
 }
 
+// cannotCheck is what a candidate gets that the check has nothing to run on:
+// under Required it waits, otherwise it goes out unchecked.
+func (g *routesGate) cannotCheck(hash, why string) (bool, error) {
+	if g.policy == synapsev1alpha1.ConfigCheckRequired {
+		return g.hold(hash, ReasonCheckConfigNotRun, "the configuration could not be checked, and policy Required holds it: "+why, checkPendingRetry, true)
+	}
+	return g.unchecked(why)
+}
+
 // Check says whether the candidate is held back.
 func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error) {
 	p := g.proxy
 	var live corev1.ConfigMap
+	noRoutes := false
 	switch err := g.client.Get(ctx, proxyUpstreamsName(p), &live); {
 	case apierrors.IsNotFound(err):
-		return g.unchecked("there are no routes yet to replace")
+		noRoutes = true
 	case err != nil:
 		return false, err
 	}
 	var deploy appsv1.Deployment
 	deployErr := g.client.Get(ctx, client.ObjectKeyFromObject(p), &deploy)
-	if deployErr != nil && !apierrors.IsNotFound(deployErr) {
+	noDeploy := apierrors.IsNotFound(deployErr)
+	if deployErr != nil && !noDeploy {
 		return false, deployErr
+	}
+	// Only the very first routes, with no proxy to run them, go out
+	// unchecked whatever the policy: the proxy waits for them.
+	if noRoutes && noDeploy {
+		return g.unchecked("there are no routes yet and the proxy has no configuration yet")
 	}
 	secretName := configSecretName(&deploy)
 
-	if sameRoutes(live.Data, c.data()) {
+	if !noRoutes && sameRoutes(live.Data, c.data()) {
 		g.Unchanged = true
 		// A verdict stays while it is about the routes now live.
 		g.Record = true
-		if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" && deployErr == nil &&
+		if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" && !noDeploy &&
 			rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
 			g.Status = rc.DeepCopy()
 		}
 		return false, nil
 	}
-	if apierrors.IsNotFound(deployErr) {
-		return g.unchecked("the proxy has no configuration yet")
+	if noDeploy {
+		return g.cannotCheck(routesCheckInput(p, "", "", g.policy, c).Key(), "the proxy has no Deployment to check the routes against")
 	}
 
 	// What the check mounts must be there. Under IfPossible the routes go
@@ -195,11 +216,7 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		var s corev1.Secret
 		err := g.client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: name}, &s)
 		if name == "" || apierrors.IsNotFound(err) {
-			why := "the Secret the check mounts does not exist yet"
-			if g.policy == synapsev1alpha1.ConfigCheckRequired {
-				return g.hold(c.hash(), ReasonCheckConfigNotRun, "the configuration could not be checked, and policy Required holds it: "+why, checkPendingRetry, true)
-			}
-			return g.unchecked(why)
+			return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the Secret the check mounts does not exist yet")
 		}
 		if err != nil {
 			return false, err

@@ -198,11 +198,13 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.recordRoutesCheck(ctx, &proxy, gate); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.GatewayAPI && (gate == nil || !gate.Held) {
-		// Held routes are not given to the proxy, and the statuses already
-		// written still describe the routes it runs.
+	if r.GatewayAPI {
 		// After the routes are written: a status that says programmed is
-		// about what the proxy has been given.
+		// about what the proxy has been given. While they are held, only
+		// what has no status yet gets one, and it says nothing is programmed.
+		if gate != nil && gate.Held {
+			gatewayStatus = heldGatewayStatuses(gatewayIn, gatewayStatus)
+		}
 		if err := r.writeGatewayStatuses(ctx, gatewayIn, gatewayStatus); err != nil {
 			return ctrl.Result{}, err
 		}

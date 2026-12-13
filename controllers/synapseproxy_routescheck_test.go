@@ -222,8 +222,17 @@ func TestRoutesCheck_TheStickyKeyIsMountedOnlyWhenTheRoutesUseIt(t *testing.T) {
 			if vol.Secret == nil || vol.Secret.SecretName != proxyStickyKeyName(p) {
 				t.Errorf("the sticky volume is %+v, want the Secret %s", vol.VolumeSource, proxyStickyKeyName(p))
 			}
-			if vol.Secret.DefaultMode == nil || *vol.Secret.DefaultMode != 0o400 {
-				t.Errorf("the sticky key file mode is %v, want 0400", vol.Secret.DefaultMode)
+			// The check pod is uid 65532 and the Secret's files are root's: the
+			// key is readable only if the mode lets the uid in, through the
+			// world bits or through its group.
+			mode := int32(0o644)
+			if vol.Secret.DefaultMode != nil {
+				mode = *vol.Secret.DefaultMode
+			}
+			sc := job.Spec.Template.Spec.SecurityContext
+			group := sc != nil && sc.FSGroup != nil && *sc.FSGroup == checkUID && mode&0o040 != 0
+			if mode&0o004 == 0 && !group {
+				t.Errorf("the sticky key (mode %04o, pod security context %+v) cannot be read by uid %d", mode, sc, checkUID)
 			}
 			var sticky, config *corev1.VolumeMount
 			ctr := job.Spec.Template.Spec.Containers[0]
@@ -623,6 +632,15 @@ func TestRoutesCheck_TheStickyKeyIsRedactedFromWhatSynapseSays(t *testing.T) {
 }
 
 func TestRoutesCheck_AHeldRouteIsNotReportedProgrammed(t *testing.T) {
+	heldGateway(t, false)
+}
+
+func TestRoutesCheck_AHoldLeavesTheStatusOfAKnownGateway(t *testing.T) {
+	heldGateway(t, true)
+}
+
+func heldGateway(t *testing.T, known bool) {
+	t.Helper()
 	if !gatewayAPIServed(t) {
 		t.Skip("the test API server is too old for the Gateway API's CRDs")
 	}
@@ -637,6 +655,12 @@ func TestRoutesCheck_AHeldRouteIsNotReportedProgrammed(t *testing.T) {
 	gw := gateway(e.ns, "web", httpListener("http", 80, "gw.example.com"))
 	gw.Generation, gw.Spec.GatewayClassName = 0, gwv1.ObjectName(e.ns)
 	e.create(&gw)
+	if known {
+		gw.Status.Conditions = []metav1.Condition{{Type: "Programmed", Status: metav1.ConditionTrue, Reason: "Programmed", Message: "earlier", LastTransitionTime: metav1.Now()}}
+		if err := e.k8s.Status().Update(e.ctx, &gw); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rule := gwv1.HTTPRouteRule{}
 	rule.BackendRefs = []gwv1.HTTPBackendRef{backendRef(e.ns, "svc")}
 	rt := httpRoute("shop", nil, rule)
@@ -655,13 +679,89 @@ func TestRoutesCheck_AHeldRouteIsNotReportedProgrammed(t *testing.T) {
 	if err := e.k8s.Get(e.ctx, client.ObjectKeyFromObject(&gw), &gw); err != nil {
 		t.Fatal(err)
 	}
-	if meta.IsStatusConditionTrue(gw.Status.Conditions, "Programmed") {
-		t.Errorf("the Gateway is Programmed with routes the proxy has not been given: %+v", gw.Status.Conditions)
+	prog := meta.FindStatusCondition(gw.Status.Conditions, "Programmed")
+	switch {
+	case known && (prog == nil || prog.Status != metav1.ConditionTrue || prog.Message != "earlier"):
+		t.Errorf("a known Gateway's status was overwritten while held: %+v", gw.Status.Conditions)
+	case !known && (prog == nil || prog.Status != metav1.ConditionFalse || prog.Reason != "RoutesHeld"):
+		t.Errorf("a new Gateway is not Programmed=False/RoutesHeld while held: %+v", gw.Status.Conditions)
 	}
 	if err := e.k8s.Get(e.ctx, client.ObjectKeyFromObject(&rt), &rt); err != nil {
 		t.Fatal(err)
 	}
-	if len(rt.Status.Parents) != 0 {
-		t.Errorf("the HTTPRoute is reported on while held: %+v", rt.Status.Parents)
+	if !known && len(rt.Status.Parents) == 0 {
+		t.Error("a new HTTPRoute has no status while its change is held")
+	}
+}
+
+func TestRoutesCheck_RequiredHoldsWhenOnlyOneOfTheRoutesAndTheDeploymentIsMissing(t *testing.T) {
+	t.Run("routes ConfigMap gone: the check runs against the Deployment", func(t *testing.T) {
+		e := newProxyEnv(t)
+		p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckRequired))
+		e.withRoutesChecker(real)
+		if err := e.k8s.Delete(e.ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: proxyUpstreamsName(p).Name}}); err != nil {
+			t.Fatal(err)
+		}
+		e.route(p, "shop.example.com", nil)
+		e.renderRoutes(p)
+		if len(e.routesJobs()) != 1 {
+			t.Errorf("%d routes check Jobs, want the check to run", len(e.routesJobs()))
+		}
+		var cm corev1.ConfigMap
+		if e.get(proxyUpstreamsName(p).Name, &cm) {
+			t.Errorf("routes were written unchecked under Required:\n%s", cm.Data[UpstreamsKey])
+		}
+	})
+	t.Run("Deployment gone: held", func(t *testing.T) {
+		e := newProxyEnv(t)
+		p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckRequired))
+		events := e.withRoutesChecker(real)
+		old := e.routesFile(p)
+		if err := e.k8s.Delete(e.ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: p.Name}}); err != nil {
+			t.Fatal(err)
+		}
+		e.route(p, "shop.example.com", nil)
+		res, err := e.routes.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.routesFile(p); got != old {
+			t.Errorf("an unchecked routes file was applied under policy Required:\n%s", got)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Error("a held change is not looked at again")
+		}
+		if got := drain(events); !hasEvent(got, "Warning "+ReasonCheckConfigNotRun) {
+			t.Errorf("the hold is silent: %v", got)
+		}
+	})
+}
+
+func TestRoutesCheck_AHoldDoesNotEraseARefusal(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckRequired))
+	e.withRoutesChecker(real)
+	e.route(p, "shop.example.com", stickyRoute())
+	job := e.checkRoutes(p)
+	e.ran(job, 1, "error: no\n")
+	e.renderRoutes(p)
+
+	if err := e.k8s.Delete(e.ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: proxyStickyKeyName(p)}}); err != nil {
+		t.Fatal(err)
+	}
+	e.renderRoutes(p)
+	e.reloaded(p)
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckFailed {
+		t.Fatalf("a hold replaced the refusal: %+v", rc)
+	}
+
+	e.reconcile(p)
+	e.renderRoutes(p)
+	e.reloaded(p)
+	if n := len(e.routesJobs()); n != 1 {
+		t.Errorf("%d routes check Jobs, want the refused candidate not checked again", n)
+	}
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckFailed {
+		t.Errorf("status.routesCheck is %+v, want the refusal", rc)
 	}
 }
