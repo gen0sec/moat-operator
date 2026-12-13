@@ -2475,11 +2475,17 @@ spec:
                       holds only for it.
                     type: string
                   message:
-                    description: Message is what Synapse said when it refused the
-                      routes.
+                    description: |-
+                      Message is what Synapse said when it refused the routes, or why they
+                      are held.
+                    type: string
+                  reason:
+                    description: Reason says why routes without a verdict are held.
                     type: string
                   result:
-                    description: Result is what the check concluded.
+                    description: |-
+                      Result is what the check concluded. It is empty while the routes are
+                      held without a verdict: Reason then says why.
                     enum:
                     - Passed
                     - Failed
@@ -2487,7 +2493,6 @@ spec:
                     type: string
                 required:
                 - hash
-                - result
                 type: object
               selector:
                 description: |-

@@ -5,15 +5,18 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -207,6 +210,39 @@ func TestRoutesCheck_TheStickyKeyIsMountedOnlyWhenTheRoutesUseIt(t *testing.T) {
 					t.Errorf("the check pod mounts %q: it needs no certificates", v.Name)
 				}
 			}
+			if !tc.want {
+				return
+			}
+			var vol *corev1.Volume
+			for i, v := range job.Spec.Template.Spec.Volumes {
+				if v.Name == "sticky-key" {
+					vol = &job.Spec.Template.Spec.Volumes[i]
+				}
+			}
+			if vol.Secret == nil || vol.Secret.SecretName != proxyStickyKeyName(p) {
+				t.Errorf("the sticky volume is %+v, want the Secret %s", vol.VolumeSource, proxyStickyKeyName(p))
+			}
+			if vol.Secret.DefaultMode == nil || *vol.Secret.DefaultMode != 0o400 {
+				t.Errorf("the sticky key file mode is %v, want 0400", vol.Secret.DefaultMode)
+			}
+			var sticky, config *corev1.VolumeMount
+			ctr := job.Spec.Template.Spec.Containers[0]
+			for i, m := range ctr.VolumeMounts {
+				switch m.Name {
+				case "sticky-key":
+					sticky = &ctr.VolumeMounts[i]
+				case "config":
+					config = &ctr.VolumeMounts[i]
+				}
+			}
+			if sticky == nil || sticky.MountPath != proxyStickyDir || !sticky.ReadOnly {
+				t.Errorf("the sticky mount is %+v, want %s read-only", sticky, proxyStickyDir)
+			}
+			if config == nil {
+				t.Error("the config mount is gone")
+			} else if got := volumeNamed(t, &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: job.Spec.Template.Spec}}}, "config").Secret.SecretName; got != e.configSecretName() {
+				t.Errorf("the check mounts config %s, the proxy runs %s", got, e.configSecretName())
+			}
 		})
 	}
 }
@@ -374,5 +410,258 @@ func TestRoutesCheckChanged_PassesOnlyAChangedVerdict(t *testing.T) {
 	}
 	if p.Create(event.CreateEvent{Object: proxy(failed)}) {
 		t.Error("a create was passed on the verdict alone")
+	}
+}
+
+func stickyRoute() map[string]string {
+	return map[string]string{"synapse.gen0sec.com/sticky-sessions": "true"}
+}
+
+func TestRoutesCheck_ARefusalDoesNotOutliveTheConfigItWasMadeWith(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckIfPossible))
+	e.withRoutesChecker(real)
+	old := e.routesFile(p)
+
+	e.route(p, "shop.example.com", nil)
+	job := e.checkRoutes(p)
+	e.ran(job, 1, "error: needs the old config\n")
+	e.renderRoutes(p)
+	e.reloaded(p)
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckFailed {
+		t.Fatalf("status.routesCheck is %+v", rc)
+	}
+	was := e.configSecretName()
+
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Logging = &synapsev1alpha1.LoggingSpec{Level: "debug"} })
+	e.reconcile(p)
+	if e.configSecretName() == was {
+		t.Fatal("the proxy config did not change")
+	}
+	e.renderRoutes(p)
+
+	if got := e.routesFile(p); got != old {
+		t.Errorf("the routes were written without a check against the new config:\n%s", got)
+	}
+	jobs := e.routesJobs()
+	if len(jobs) != 1 || jobs[0].Name == job.Name {
+		t.Errorf("the refusal under the old config stood: %d Jobs, first %q, was %q", len(jobs), jobs[0].Name, job.Name)
+	}
+}
+
+func TestRoutesCheck_RequiredHoldsWhatItCannotCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		annotations map[string]string
+		remove      func(e *proxyEnv, p *synapsev1alpha1.SynapseProxy) client.Object
+	}{
+		"a sticky key Secret that is gone": {stickyRoute(), func(e *proxyEnv, p *synapsev1alpha1.SynapseProxy) client.Object {
+			return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: proxyStickyKeyName(p)}}
+		}},
+		"a config Secret that is gone": {nil, func(e *proxyEnv, p *synapsev1alpha1.SynapseProxy) client.Object {
+			return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: e.configSecretName()}}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckRequired))
+			events := e.withRoutesChecker(real)
+			old := e.routesFile(p)
+			if err := e.k8s.Delete(e.ctx, tc.remove(e, p)); err != nil {
+				t.Fatal(err)
+			}
+
+			e.route(p, "shop.example.com", tc.annotations)
+			res, err := e.routes.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.reloaded(p)
+
+			if got := e.routesFile(p); got != old {
+				t.Errorf("an unchecked routes file was applied under policy Required:\n%s", got)
+			}
+			if res.RequeueAfter <= 0 {
+				t.Error("a held change is not looked at again")
+			}
+			if got := drain(events); !hasEvent(got, "Warning "+ReasonCheckConfigNotRun) {
+				t.Errorf("the hold is silent: %v", got)
+			}
+			e.reconcile(p)
+			wantCondition(t, p, ConditionRoutesValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+		})
+	}
+}
+
+func TestRoutesCheck_IfPossibleAppliesWhatItCannotCheck(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckIfPossible))
+	events := e.withRoutesChecker(real)
+	if err := e.k8s.Delete(e.ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: proxyStickyKeyName(p)}}); err != nil {
+		t.Fatal(err)
+	}
+	e.route(p, "shop.example.com", stickyRoute())
+	e.renderRoutes(p)
+	if !strings.Contains(e.routesFile(p), "shop.example.com") {
+		t.Error("the routes were held under IfPossible")
+	}
+	if got := drain(events); !hasEvent(got, "Warning RoutesNotChecked") {
+		t.Errorf("no Warning RoutesNotChecked: %v", got)
+	}
+}
+
+func TestRoutesCheck_AMissingAPIKeySecretDoesNotStopTheCheck(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckRequired))
+	e.withRoutesChecker(real)
+	old := e.routesFile(p)
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.Platform = &synapsev1alpha1.PlatformSpec{APIKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "gone", Key: "k"}}
+	})
+
+	e.route(p, "shop.example.com", nil)
+	e.renderRoutes(p)
+
+	if len(e.routesJobs()) != 1 {
+		t.Errorf("%d routes check Jobs, want the check to run", len(e.routesJobs()))
+	}
+	if got := e.routesFile(p); got != old {
+		t.Error("the routes were applied without a verdict under policy Required")
+	}
+}
+
+func TestRoutesCheck_AHoldIsSaidOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		policy synapsev1alpha1.ConfigCheckPolicy
+		stuck  bool
+		reason string
+	}{
+		"image pull":       {synapsev1alpha1.ConfigCheckIfPossible, true, ReasonCheckImageNotPulled},
+		"required not run": {synapsev1alpha1.ConfigCheckRequired, false, ReasonCheckConfigNotRun},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			p := e.running(routesOptIn(tc.policy))
+			now := real
+			events := e.withRoutesChecker(func() time.Time { return now() })
+			e.route(p, "shop.example.com", nil)
+			job := e.checkRoutes(p)
+			if tc.stuck {
+				e.stuck(job, "ImagePullBackOff")
+			} else {
+				now = func() time.Time { return time.Now().Add(checkPatience + time.Minute) }
+			}
+			e.renderRoutes(p)
+			e.reloaded(p)
+
+			got := drain(events)
+			if !hasEvent(got, "Warning "+tc.reason) {
+				t.Errorf("no Warning %s: %v", tc.reason, got)
+			}
+			rc := p.Status.RoutesCheck
+			if rc == nil || rc.Reason != tc.reason || rc.Message == "" || rc.Result != "" {
+				t.Errorf("status.routesCheck is %+v, want the reason %s and no result", rc, tc.reason)
+			}
+			e.reconcile(p)
+			c := wantCondition(t, p, ConditionRoutesValid, metav1.ConditionUnknown, tc.reason)
+			if c.Message == "" {
+				t.Error("RoutesValid has no message")
+			}
+
+			e.renderRoutes(p)
+			if got := drain(events); hasEvent(got, "Warning "+tc.reason) {
+				t.Errorf("the hold was announced again: %v", got)
+			}
+		})
+	}
+}
+
+func TestRoutesCheck_APassedVerdictOutlivesTheWrite(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckIfPossible))
+	e.withRoutesChecker(real)
+	e.route(p, "shop.example.com", nil)
+	job := e.checkRoutes(p)
+	e.ran(job, 0, "")
+	e.renderRoutes(p)
+	e.renderRoutes(p)
+	e.renderRoutes(p)
+	e.reloaded(p)
+
+	if !strings.Contains(e.routesFile(p), "shop.example.com") {
+		t.Fatal("the passed routes did not land")
+	}
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+		t.Fatalf("status.routesCheck is %+v after the write", rc)
+	}
+	e.reconcile(p)
+	wantCondition(t, p, ConditionRoutesValid, metav1.ConditionTrue, ReasonRoutesChecked)
+}
+
+func TestRoutesCheck_TheStickyKeyIsRedactedFromWhatSynapseSays(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckIfPossible))
+	e.withRoutesChecker(real)
+	var secret corev1.Secret
+	if !e.get(proxyStickyKeyName(p), &secret) {
+		t.Fatal("no sticky key Secret")
+	}
+	key := string(secret.Data[proxyStickyKey])
+
+	e.route(p, "shop.example.com", stickyRoute())
+	job := e.checkRoutes(p)
+	e.ran(job, 1, "error: bad sticky key "+key+" in the file\n")
+	e.renderRoutes(p)
+	e.reloaded(p)
+
+	rc := p.Status.RoutesCheck
+	if rc == nil || rc.Result != synapsev1alpha1.ConfigCheckFailed {
+		t.Fatalf("status.routesCheck is %+v", rc)
+	}
+	if strings.Contains(rc.Message, key) || !strings.Contains(rc.Message, "[redacted]") {
+		t.Errorf("the sticky key reached the status: %q", rc.Message)
+	}
+}
+
+func TestRoutesCheck_AHeldRouteIsNotReportedProgrammed(t *testing.T) {
+	if !gatewayAPIServed(t) {
+		t.Skip("the test API server is too old for the Gateway API's CRDs")
+	}
+	e := newProxyEnv(t)
+	e.routes.GatewayAPI = true
+	p := e.running(routesOptIn(synapsev1alpha1.ConfigCheckIfPossible))
+	e.withRoutesChecker(real)
+
+	class := gwClass(e.ns, e.ns, "edge")
+	class.Generation = 0
+	e.create(&class)
+	gw := gateway(e.ns, "web", httpListener("http", 80, "gw.example.com"))
+	gw.Generation, gw.Spec.GatewayClassName = 0, gwv1.ObjectName(e.ns)
+	e.create(&gw)
+	rule := gwv1.HTTPRouteRule{}
+	rule.BackendRefs = []gwv1.HTTPBackendRef{backendRef(e.ns, "svc")}
+	rt := httpRoute("shop", nil, rule)
+	rt.Generation, rt.CreationTimestamp, rt.Namespace = 0, metav1.Time{}, e.ns
+	rt.Spec.ParentRefs = []gwv1.ParentReference{{Namespace: ptr(gwv1.Namespace(e.ns)), Name: "web"}}
+	e.create(&rt)
+	e.create(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "svc"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}}},
+	})
+
+	e.renderRoutes(p)
+	if len(e.routesJobs()) != 1 {
+		t.Fatalf("the change was not held for a check: %d Jobs", len(e.routesJobs()))
+	}
+	if err := e.k8s.Get(e.ctx, client.ObjectKeyFromObject(&gw), &gw); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IsStatusConditionTrue(gw.Status.Conditions, "Programmed") {
+		t.Errorf("the Gateway is Programmed with routes the proxy has not been given: %+v", gw.Status.Conditions)
+	}
+	if err := e.k8s.Get(e.ctx, client.ObjectKeyFromObject(&rt), &rt); err != nil {
+		t.Fatal(err)
+	}
+	if len(rt.Status.Parents) != 0 {
+		t.Errorf("the HTTPRoute is reported on while held: %+v", rt.Status.Parents)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -77,7 +78,9 @@ func sameRoutes(live, want map[string]string) bool {
 func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy, c routesCandidate) checkInput {
 	in := proxyCheckInput(p, secretName, "", apiKey, policy, nil)
 	in.Part = proxyPartRoutesCheck
-	in.ConfigHash = c.hash()
+	// The mounted config Secret is named after its content, so a change to
+	// the proxy's configuration is a new key.
+	in.ConfigHash = c.hash() + ":" + secretName
 	in.RetryNotRun = true
 	data := c.data()
 	in.Companion = func(m metav1.ObjectMeta) client.Object {
@@ -85,7 +88,7 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 	}
 	if c.Sticky {
 		in.Volumes = append(in.Volumes, corev1.Volume{Name: "sticky-key", VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: proxyStickyKeyName(p)},
+			Secret: &corev1.SecretVolumeSource{SecretName: proxyStickyKeyName(p), DefaultMode: kptr.To(int32(0o400))},
 		}})
 		in.Mounts = append(in.Mounts, corev1.VolumeMount{Name: "sticky-key", MountPath: proxyStickyDir, ReadOnly: true})
 	}
@@ -105,7 +108,9 @@ type routesGate struct {
 	Held bool
 	// Requeue is when to look at a held candidate again.
 	Requeue time.Duration
-	// Status is a verdict reached in this render, to be recorded.
+	// Record says status.routesCheck is to become Status, which is nil to
+	// clear it. Without it the status stays as it is.
+	Record bool
 	Status *synapsev1alpha1.RoutesCheckStatus
 	// Unchanged says the candidate is what the ConfigMap already holds.
 	Unchanged bool
@@ -121,7 +126,31 @@ func (g *routesGate) warn(reason, format string, args ...any) {
 // proxy to check it with, and the proxy waits for its routes.
 func (g *routesGate) unchecked(why string) (bool, error) {
 	g.warn("RoutesNotChecked", "the routes were applied without a check: %s", why)
+	g.Record = true
 	return false, nil
+}
+
+// hold keeps the candidate back for a reason that is no verdict on it, and
+// says so once.
+func (g *routesGate) hold(hash, reason, message string, requeue time.Duration, warn bool) (bool, error) {
+	rc := &synapsev1alpha1.RoutesCheckStatus{Hash: hash, Reason: reason, Message: message}
+	if prior := g.proxy.Status.RoutesCheck; warn && (prior == nil || prior.Result != "" || prior.Hash != hash || prior.Reason != reason || prior.Message != message) {
+		g.warn(reason, "the routes were held back: %s", message)
+	}
+	g.Record, g.Status = true, rc
+	g.Held, g.Requeue = true, requeue
+	return true, nil
+}
+
+// configSecretName is the Secret the Deployment mounts as the proxy's
+// configuration.
+func configSecretName(d *appsv1.Deployment) string {
+	for _, v := range d.Spec.Template.Spec.Volumes {
+		if v.Name == "config" && v.Secret != nil {
+			return v.Secret.SecretName
+		}
+	}
+	return ""
 }
 
 // Check says whether the candidate is held back.
@@ -133,39 +162,56 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		return g.unchecked("there are no routes yet to replace")
 	case err != nil:
 		return false, err
-	case sameRoutes(live.Data, c.data()):
+	}
+	var deploy appsv1.Deployment
+	deployErr := g.client.Get(ctx, client.ObjectKeyFromObject(p), &deploy)
+	if deployErr != nil && !apierrors.IsNotFound(deployErr) {
+		return false, deployErr
+	}
+	secretName := configSecretName(&deploy)
+
+	if sameRoutes(live.Data, c.data()) {
 		g.Unchanged = true
+		// A verdict stays while it is about the routes now live.
+		g.Record = true
+		if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" && deployErr == nil &&
+			rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
+			g.Status = rc.DeepCopy()
+		}
 		return false, nil
 	}
-
-	var deploy appsv1.Deployment
-	switch err := g.client.Get(ctx, client.ObjectKeyFromObject(p), &deploy); {
-	case apierrors.IsNotFound(err):
+	if apierrors.IsNotFound(deployErr) {
 		return g.unchecked("the proxy has no configuration yet")
-	case err != nil:
-		return false, err
 	}
-	secretName := ""
-	for _, v := range deploy.Spec.Template.Spec.Volumes {
-		if v.Name == "config" && v.Secret != nil {
-			secretName = v.Secret.SecretName
-		}
-	}
+
+	// What the check mounts must be there. Under IfPossible the routes go
+	// out without a check; under Required they wait for it.
 	mounted := []string{secretName}
 	if c.Sticky {
 		mounted = append(mounted, proxyStickyKeyName(p))
 	}
+	var redact []string
 	for _, name := range mounted {
 		var s corev1.Secret
 		err := g.client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: name}, &s)
 		if name == "" || apierrors.IsNotFound(err) {
-			return g.unchecked("the Secret the check mounts does not exist yet")
+			why := "the Secret the check mounts does not exist yet"
+			if g.policy == synapsev1alpha1.ConfigCheckRequired {
+				return g.hold(c.hash(), ReasonCheckConfigNotRun, "the configuration could not be checked, and policy Required holds it: "+why, checkPendingRetry, true)
+			}
+			return g.unchecked(why)
 		}
 		if err != nil {
 			return false, err
 		}
+		if name == proxyStickyKeyName(p) {
+			if k := s.Data[proxyStickyKey]; len(k) > 0 {
+				redact = append(redact, string(k))
+			}
+		}
 	}
 
+	// Without the API key the check still runs: it is only redacted.
 	var ref *synapsev1alpha1.SecretKeyReference
 	if p.Spec.Platform != nil {
 		ref = p.Spec.Platform.APIKeySecretRef
@@ -175,21 +221,24 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		return false, err
 	}
 	if msg != "" {
-		return g.unchecked(msg)
+		apiKey = ""
 	}
 	var (
 		prior *synapsev1alpha1.ConfigCheckStatus
 		valid *metav1.Condition
 	)
-	if rc := p.Status.RoutesCheck; rc != nil {
+	if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" {
 		prior = &synapsev1alpha1.ConfigCheckStatus{Hash: rc.Hash, Result: rc.Result}
 		valid = &metav1.Condition{Reason: ReasonCheckConfigFailed, Message: rc.Message}
 	}
-	d, err := decideCheck(ctx, g.checker, routesCheckInput(p, secretName, apiKey, g.policy, c), prior, valid)
+	in := routesCheckInput(p, secretName, apiKey, g.policy, c)
+	in.Redact = redact
+	d, err := decideCheck(ctx, g.checker, in, prior, valid)
 	if err != nil {
 		return false, err
 	}
 	if d.Record && d.Status != nil {
+		g.Record = true
 		g.Status = &synapsev1alpha1.RoutesCheckStatus{Hash: d.Status.Hash, Result: d.Status.Result}
 		switch d.Status.Result {
 		case synapsev1alpha1.ConfigCheckFailed:
@@ -203,6 +252,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		g.warn(ReasonCheckConfigNotRun, "%s", d.Event)
 	}
 	if d.Held {
+		if !d.Record && !d.Invalid && d.Reason != "" {
+			return g.hold(in.Key(), d.Reason, d.Message, d.Requeue, d.Reason != ReasonCheckPending)
+		}
 		g.Held, g.Requeue = true, d.Requeue
 	}
 	return d.Held, nil
@@ -222,6 +274,9 @@ func routesCheckValid(spec *synapsev1alpha1.ConfigCheckSpec, rc *synapsev1alpha1
 		c.Status, c.Reason, c.Message = metav1.ConditionFalse, ReasonCheckConfigFailed, rc.Message
 	default:
 		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, ReasonCheckConfigNotRun, rc.Message
+		if rc.Result == "" && rc.Reason != "" {
+			c.Reason = rc.Reason
+		}
 	}
 	return c
 }

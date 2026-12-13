@@ -71,6 +71,8 @@ type checkInput struct {
 	ConfigHash string
 	// APIKey is only used to redact it from messages.
 	APIKey string
+	// Redact are more values to drop from what Synapse says.
+	Redact []string
 	Policy synapsev1alpha1.ConfigCheckPolicy
 
 	ImagePullSecrets []corev1.LocalObjectReference
@@ -275,7 +277,7 @@ type Checker interface {
 
 // checkVerdict reads the Job and its pods. Exit 0 passes and exit 1 is a
 // refusal; every other outcome says nothing about the config.
-func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey string) checkResult {
+func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, redact ...string) checkResult {
 	var pulling string
 	for _, pod := range pods {
 		for _, cs := range pod.Status.ContainerStatuses {
@@ -284,7 +286,7 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey str
 				case 0:
 					return checkResult{State: checkPassed}
 				case 1:
-					msg := checkMessage(t.Message, apiKey)
+					msg := checkMessage(t.Message, redact...)
 					if msg == "" {
 						msg = "synapse --check-config exited 1"
 					}
@@ -328,7 +330,13 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey str
 
 // checkMessage keeps the error lines of what Synapse printed, drops the API
 // key and caps the result.
-func checkMessage(raw, apiKey string) string {
+func checkMessage(raw string, redact ...string) string {
+	// Before the lines are split: a binary key can hold a newline.
+	for _, v := range redact {
+		if v != "" {
+			raw = strings.ReplaceAll(raw, v, "[redacted]")
+		}
+	}
 	var keep []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -337,9 +345,6 @@ func checkMessage(raw, apiKey string) string {
 		}
 	}
 	msg := strings.Join(keep, "\n")
-	if apiKey != "" {
-		msg = strings.ReplaceAll(msg, apiKey, "[redacted]")
-	}
 	if len(msg) > checkMessageMax {
 		msg = msg[:checkMessageMax]
 		for !utf8.ValidString(msg) {
@@ -399,7 +404,7 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 			own = append(own, pods.Items[i])
 		}
 	}
-	res := checkVerdict(live, own, c.now(), in.APIKey)
+	res := checkVerdict(live, own, c.now(), append([]string{in.APIKey}, in.Redact...)...)
 	switch res.State {
 	case checkPending:
 		// The candidate is made after the Job, from this pass's data. When a

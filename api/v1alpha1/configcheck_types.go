@@ -76,10 +76,19 @@ type RoutesCheckStatus struct {
 	// holds only for it.
 	Hash string `json:"hash"`
 
-	// Result is what the check concluded.
-	Result ConfigCheckResult `json:"result"`
+	// Result is what the check concluded. It is empty while the routes are
+	// held without a verdict: Reason then says why.
+	//
+	// +optional
+	Result ConfigCheckResult `json:"result,omitempty"`
 
-	// Message is what Synapse said when it refused the routes.
+	// Reason says why routes without a verdict are held.
+	//
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message is what Synapse said when it refused the routes, or why they
+	// are held.
 	//
 	// +optional
 	Message string `json:"message,omitempty"`
