@@ -274,6 +274,19 @@ A check is valid for one image and one configuration. `status.configCheck` recor
 
 The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create, delete and patch Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing. The check is made once, at startup: restart the operator after the role is fixed.
 
+### Checking routes changes
+
+By default a change to an Ingress or Gateway is written to `<name>-upstreams` without a check, and Synapse validates it when it reloads. `spec.configCheck.routes: true` makes the route controller run `synapse --check-config` on every changed routes file first, in a Job of its own, with the proxy's rendered configuration and the candidate routes file. Only a file that passes is written. It is off by default, and `policy: Off` turns it off too.
+
+- **Every routes change waits for the check.** On the P25 measurements (one machine, k3s in Docker) the median was about 3.5 s from the edit to the verdict, and the worst case 6.4 s. That is the delay each change gets with the opt-in on, and it is not a promise for another cluster.
+- **A refusal keeps the routes that run.** The candidate is not written, nothing about it is announced, and the proxy controller sets `RoutesValid` to False with reason `CheckConfigFailed` and Synapse's message. A Warning event `CheckConfigFailed` goes on the `SynapseProxy`, once per verdict. A later good change is checked and written as usual. Changes that arrive together are checked as one: a newer candidate replaces the Job of an older one.
+- **The policy is the one of the [configuration check](#configuration-check).** Under `IfPossible` a check that gives no answer lets the routes through with a Warning `CheckConfigNotRun`, and `RoutesValid` is Unknown. It is asked again on the next change. Under `Required` the routes are held and the check is retried every 5 minutes.
+- **The first routes file is not checked.** While `<name>-upstreams` does not exist, or the proxy's configuration Secret does not yet, the file is written at once with a Warning `RoutesNotChecked`: the proxy waits for its routes, so holding them would hold it for ever.
+- **The check pod can read the sticky-session key,** but only when the candidate routes use sticky sessions. This widens the rule that the check pod holds no sticky-session key, under this opt-in only. No certificate is mounted.
+- **No per-object Warnings yet.** A refusal is reported on the `SynapseProxy`, not on the Ingress or Gateway that caused it.
+
+`RoutesValid` appears on the `SynapseProxy` only while `spec.configCheck.routes` is set and a verdict is recorded in `status.routesCheck`. It is `True` (`RoutesChecked`) after a pass, `False` (`CheckConfigFailed`) for a refusal and `Unknown` (`CheckConfigNotRun`) for a change applied without a check. It goes when the routes file is unchanged again or the opt-in is removed.
+
 ### Custom response pages
 
 `spec.responsePages` replaces the pages Synapse answers with. It names a ConfigMap in the proxy's namespace and, for each of `block`, `deny`, `challenge`, `challengeFailed`, `rateLimited`, `error` and `requestError`, the keys that hold the `html`, `json` and `text` templates. Each page MAY set `csp`, or `disableCSP: true`, but not both. These are the global pages. At least one page or one set MUST be set, and so MUST at least one field of it.

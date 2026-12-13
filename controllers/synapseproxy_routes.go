@@ -2,8 +2,10 @@ package controllers
 
 import (
 	"context"
+	"reflect"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -75,6 +77,11 @@ type SynapseRouteReconciler struct {
 	Reader client.Reader
 	// Clock is where "now" comes from. nil ⇒ time.Now.
 	Clock func() time.Time
+	// Checker runs the checks of the routes of a proxy that sets
+	// spec.configCheck.routes. nil ⇒ none is run.
+	Checker Checker
+	// NoJobs says the operator may not use Jobs, so they are not watched.
+	NoJobs bool
 }
 
 func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -173,6 +180,11 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return lookups()
 		}
 	}
+	var gate *routesGate
+	if cc := proxy.Spec.ConfigCheck; cc != nil && cc.Routes && r.Checker != nil && checkPolicy(cc) != synapsev1alpha1.ConfigCheckOff {
+		gate = &routesGate{client: r.Client, checker: r.Checker, recorder: r.Recorder, proxy: &proxy, policy: checkPolicy(cc)}
+		render.RoutesGate = gate.Check
+	}
 	var claimsNotRecorded bool
 	if _, _, _, err = render.renderCounting(ctx, new(int), &claimsNotRecorded); err != nil {
 		// It is retried, but until it succeeds the proxy serves the routes
@@ -181,6 +193,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if r.Recorder != nil {
 			r.Recorder.Eventf(&proxy, corev1.EventTypeWarning, "RoutesNotRendered", "%v", err)
 		}
+		return ctrl.Result{}, err
+	}
+	if err := r.recordRoutesCheck(ctx, &proxy, gate); err != nil {
 		return ctrl.Result{}, err
 	}
 	if r.GatewayAPI {
@@ -199,7 +214,32 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
+	if gate != nil && gate.Held && gate.Requeue > 0 {
+		return ctrl.Result{RequeueAfter: gate.Requeue}, nil
+	}
 	return ctrl.Result{}, nil
+}
+
+// recordRoutesCheck writes the verdict on the routes to status.routesCheck,
+// the only part of the status this controller writes. The proxy controller
+// turns it into a condition. A verdict stays while the routes it is about
+// are held, and goes when they are not.
+func (r *SynapseRouteReconciler) recordRoutesCheck(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, gate *routesGate) error {
+	want := proxy.Status.RoutesCheck
+	switch {
+	case gate == nil:
+		want = nil
+	case gate.Status != nil:
+		want = gate.Status
+	case gate.Unchanged:
+		want = nil
+	}
+	if reflect.DeepEqual(want, proxy.Status.RoutesCheck) {
+		return nil
+	}
+	before := proxy.DeepCopy()
+	proxy.Status.RoutesCheck = want
+	return r.Status().Patch(ctx, proxy, client.MergeFrom(before))
 }
 
 // sweepGateways is sweepGatewayStatuses where the Gateway API is served.
@@ -334,6 +374,10 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Service{}, everyProxy).
 		// Certificate issuance and renewal, and a CA changing.
 		Watches(&corev1.Secret{}, everyProxy, builder.WithPredicates(tlsSecrets))
+	if !r.NoJobs {
+		// A check that ends is news: the routes it held may now be written.
+		b = b.Owns(&batchv1.Job{})
+	}
 	if r.GatewayAPI {
 		// What is written to them is their status, which is not a reason
 		// to look at them again.
