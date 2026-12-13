@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -38,6 +40,9 @@ const (
 	ConditionAvailable = "Available"
 	// ConditionReady is the summary: the spec as written is what runs.
 	ConditionReady = "Ready"
+	// ConditionRoutesValid says whether Synapse accepted the latest routes
+	// the proxy was given, for a proxy that sets spec.configCheck.routes.
+	ConditionRoutesValid = "RoutesValid"
 
 	ReasonRendered          = "Rendered"
 	ReasonInvalidConfig     = "InvalidConfig"
@@ -58,6 +63,7 @@ const (
 	ReasonCheckPending        = "CheckPending"
 	ReasonCheckConfigNotRun   = "CheckConfigNotRun"
 	ReasonCheckImageNotPulled = "CheckImageNotPulled"
+	ReasonRoutesChecked       = "RoutesChecked"
 )
 
 // proxyFieldOwner is the field manager the proxy's objects are applied as.
@@ -568,6 +574,12 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
 	}
+	if c := routesCheckValid(proxy.Spec.ConfigCheck, status.RoutesCheck); c != nil {
+		c.ObservedGeneration = proxy.Generation
+		meta.SetStatusCondition(&status.Conditions, *c)
+	} else {
+		meta.RemoveStatusCondition(&status.Conditions, ConditionRoutesValid)
+	}
 
 	// The running pods are reported whatever the outcome: an invalid spec
 	// does not stop what is already there.
@@ -759,7 +771,9 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// Named explicitly: the route controller is also `For` this kind.
 		Named("synapse-proxy").
 		// Only the spec: this controller's own status writes are not news.
-		For(&synapsev1alpha1.SynapseProxy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// The route controller's verdict on the routes is the exception: this
+		// controller turns it into a condition.
+		For(&synapsev1alpha1.SynapseProxy{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, routesCheckChanged()))).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
@@ -929,5 +943,19 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 			return &corev1.ConfigMap{ObjectMeta: m, Data: data}
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
+	}
+}
+
+// routesCheckChanged passes an update that changes status.routesCheck.
+func routesCheckChanged() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*synapsev1alpha1.SynapseProxy)
+			n, ok2 := e.ObjectNew.(*synapsev1alpha1.SynapseProxy)
+			return ok1 && ok2 && !reflect.DeepEqual(o.Status.RoutesCheck, n.Status.RoutesCheck)
+		},
 	}
 }

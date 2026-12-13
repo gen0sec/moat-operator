@@ -300,3 +300,63 @@ func (r *SynapseRouteReconciler) sweepGatewayStatuses(ctx context.Context) error
 	}
 	return r.writeGatewayStatuses(ctx, in, gatewayStatuses{})
 }
+
+// reasonRoutesHeld is the reason of a Gateway whose routes wait for the
+// configuration check.
+const reasonRoutesHeld = "RoutesHeld"
+
+// heldGatewayStatuses is what to write while the routes are held back: the
+// objects that have no status yet get theirs, with nothing programmed, and
+// the ones that have one keep it, as it describes the routes that run.
+func heldGatewayStatuses(in gatewayInputs, st gatewayStatuses) gatewayStatuses {
+	const message = "the routes wait for the configuration check"
+	unseen := func(cs []metav1.Condition) bool {
+		for _, c := range cs {
+			if c.Status != metav1.ConditionUnknown || c.Reason != string(gwv1.GatewayReasonPending) {
+				return false
+			}
+		}
+		return true
+	}
+	held := gatewayStatuses{
+		classes:  map[string][]metav1.Condition{},
+		gateways: map[types.NamespacedName]gwv1.GatewayStatus{},
+		routes:   map[types.NamespacedName][]gwv1.RouteParentStatus{},
+	}
+	for i := range in.classes {
+		gc := &in.classes[i]
+		if want, ok := st.classes[gc.Name]; ok && len(gc.Status.Conditions) == 0 {
+			held.classes[gc.Name] = want
+		}
+	}
+	for i := range in.gateways {
+		gw := &in.gateways[i]
+		key := client.ObjectKeyFromObject(gw)
+		want, ok := st.gateways[key]
+		if !ok || !unseen(gw.Status.Conditions) {
+			continue
+		}
+		want = *want.DeepCopy()
+		for j := range want.Conditions {
+			if want.Conditions[j].Type == string(gwv1.GatewayConditionProgrammed) {
+				want.Conditions[j] = condition(want.Conditions[j].Type, false, reasonRoutesHeld, message, gw.Generation)
+			}
+		}
+		for j := range want.Listeners {
+			for k := range want.Listeners[j].Conditions {
+				if want.Listeners[j].Conditions[k].Type == string(gwv1.ListenerConditionProgrammed) {
+					want.Listeners[j].Conditions[k] = condition(want.Listeners[j].Conditions[k].Type, false, reasonRoutesHeld, message, gw.Generation)
+				}
+			}
+		}
+		held.gateways[key] = want
+	}
+	for i := range in.routes {
+		rt := &in.routes[i]
+		key := client.ObjectKeyFromObject(rt)
+		if want, ok := st.routes[key]; ok && len(rt.Status.Parents) == 0 {
+			held.routes[key] = want
+		}
+	}
+	return held
+}

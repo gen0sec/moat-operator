@@ -97,6 +97,10 @@ type IngressReconciler struct {
 	// before anything is written. It is how a SynapseProxy's Gateways get
 	// into the same output as its Ingresses.
 	RenderExtra func(ctx context.Context, m *renderModel) error
+	// RoutesGate, when set, is asked before the routes ConfigMap is
+	// written. It returns true to hold the routes back: nothing is
+	// written, and the pods keep the routes they have.
+	RoutesGate func(ctx context.Context, c routesCandidate) (hold bool, err error)
 	// HostOwnership gives a host to the namespace whose object claimed it
 	// first: another namespace's rule, server-alias or TLS host for it is
 	// left out and reported. Off, the first source in render order wins.
@@ -681,6 +685,18 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		err     error
 	)
 	if r.usesConfigMapOutput() {
+		if r.RoutesGate != nil {
+			files := map[string]string{}
+			maps.Copy(files, m.caFiles)
+			maps.Copy(files, m.pages.fileData())
+			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky})
+			if gateErr != nil {
+				return false, matched, hosts, gateErr
+			}
+			if hold {
+				return false, matched, hosts, nil
+			}
+		}
 		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pages.fileData())
 		if err != nil {
 			mRenderErrTotal.Inc()

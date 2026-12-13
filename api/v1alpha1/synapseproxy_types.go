@@ -642,6 +642,12 @@ type SynapseProxyStatus struct {
 	// +optional
 	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
 
+	// RoutesCheck is the last finished check of a routes change. It is only
+	// set while spec.configCheck.routes is true.
+	//
+	// +optional
+	RoutesCheck *RoutesCheckStatus `json:"routesCheck,omitempty"`
+
 	// Replicas is the number of proxy pods.
 	//
 	// +optional

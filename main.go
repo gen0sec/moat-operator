@@ -392,7 +392,7 @@ func main() {
 			}
 			if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
 				mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
-					Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
+					Label: controllers.CheckJobSelector(),
 				}
 			}
 		}

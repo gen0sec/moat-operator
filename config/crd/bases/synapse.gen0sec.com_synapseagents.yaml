@@ -1079,6 +1079,14 @@ spec:
                     - Required
                     - "Off"
                     type: string
+                  routes:
+                    description: |-
+                      Routes also checks every change to the routes the proxy is given from
+                      its Ingresses and Gateways, with the same policy, before the routes
+                      reach the proxy's pods. Only a SynapseProxy reads it. A routes change
+                      then takes a few seconds longer to apply, and a pod that checks it
+                      mounts the sticky signing key when the routes use sticky sessions.
+                    type: boolean
                 type: object
               eastWest:
                 description: |-

@@ -53,6 +53,11 @@ func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain,
 		GatewayAPI:    gatewayAPI,
 		Namespace:     namespace,
 		Reader:        mgr.GetAPIReader(),
+		Checker:       &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
+	}
+	if jobsMissing != "" {
+		routes.Checker = noJobsChecker{Missing: jobsMissing, Install: proxyInstall}
+		routes.NoJobs = true
 	}
 	if err := routes.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("route controller: %w", err)
