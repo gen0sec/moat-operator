@@ -384,7 +384,7 @@ type ProxyServerSpec struct {
 	Threads *intstr.IntOrString `json:"threads,omitempty"`
 
 	// WorkStealing lets a service thread run the tasks of another. Unset
-	// leaves Synapse's default (true).
+	// leaves Synapse's default: true before 0.8.11, false from 0.8.11.
 	//
 	// +optional
 	WorkStealing *bool `json:"workStealing,omitempty"`
