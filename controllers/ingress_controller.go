@@ -133,6 +133,8 @@ type IngressReconciler struct {
 	// DefaultForwardedFor and DefaultCircuitBreaker are the proxy-wide route
 	// switches. nil ⇒ none.
 	DefaultForwardedFor, DefaultCircuitBreaker *bool
+	// DefaultPassiveHealth is the proxy-wide passive_health. nil ⇒ none.
+	DefaultPassiveHealth *passiveHealth
 
 	// ResponsePages is the proxy-wide set of response pages, nil for none.
 	// Its files go into the routes ConfigMap beside the routes file.
@@ -342,6 +344,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 	r.resolveDefaultUpstreamTLS(ctx, m)
 	r.resolveDefaultHSTS(m)
 	m.defaultForwardedFor, m.defaultCircuitBreaker = r.DefaultForwardedFor, r.DefaultCircuitBreaker
+	m.defaultPassiveHealth = r.DefaultPassiveHealth
 	if r.usesConfigMapOutput() {
 		m.pages = r.ResponsePages
 		m.pageBytes = r.ResponsePages.size()

@@ -29,8 +29,12 @@ type v2File struct {
 			SecretFile string `json:"secret_file"`
 		} `json:"sticky_sessions"`
 	} `json:"proxy"`
-	UpstreamTLS *v2TLSOf `json:"upstream_tls"`
-	Internal    []struct {
+	UpstreamTLS   *v2TLSOf `json:"upstream_tls"`
+	PassiveHealth *struct {
+		MaxConnectFailures *uint32 `json:"max_connect_failures"`
+		EjectionSeconds    *uint64 `json:"ejection_secs"`
+	} `json:"passive_health"`
+	Internal []struct {
 		Path     string `json:"path"`
 		Upstream string `json:"upstream"`
 	} `json:"internal"`
