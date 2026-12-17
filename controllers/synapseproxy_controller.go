@@ -961,26 +961,37 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		}}},
 		Mounts: []corev1.VolumeMount{{Name: "config", MountPath: proxyConfigDir, ReadOnly: true}},
 		Companion: func(m metav1.ObjectMeta) client.Object {
-			model := newRenderModel()
-			model.pages = pages
+			hostSets := map[string]string{}
 			// The check reads the sets as a host chooses them.
 			for _, set := range pagesSets(pages) {
-				host := set.Name + ".check.invalid"
-				model.hosts[host] = map[string]*routeCfg{}
-				if model.hostPageSet == nil {
-					model.hostPageSet = map[string]pageSetClaim{}
-				}
-				model.hostPageSet[host] = pageSetClaim{set: set.Name}
+				hostSets[set.Name+".check.invalid"] = set.Name
 			}
-			data := pages.fileData()
-			if data == nil {
-				data = map[string]string{}
-			}
-			data[UpstreamsKey] = renderUpstreamsV2(model)
+			data := stubRoutesData(pages, hostSets)
 			return &corev1.ConfigMap{ObjectMeta: m, Data: data}
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
 	}
+}
+
+// stubRoutesData is the data of a stub routes ConfigMap: the template files of
+// pages and a routes file with no certificates, no sticky key and no paths.
+// hostSets maps a host to the name of the set of pages it chooses.
+func stubRoutesData(pages *responsePageSet, hostSets map[string]string) map[string]string {
+	model := newRenderModel()
+	model.pages = pages
+	for host, set := range hostSets {
+		model.hosts[host] = map[string]*routeCfg{}
+		if model.hostPageSet == nil {
+			model.hostPageSet = map[string]pageSetClaim{}
+		}
+		model.hostPageSet[host] = pageSetClaim{set: set}
+	}
+	data := pages.fileData()
+	if data == nil {
+		data = map[string]string{}
+	}
+	data[UpstreamsKey] = renderUpstreamsV2(model)
+	return data
 }
 
 // routesCheckChanged passes an update that changes status.routesCheck.
