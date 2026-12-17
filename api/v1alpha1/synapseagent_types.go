@@ -334,6 +334,13 @@ type AgentDetectionsSpec struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
+// EdgeBaselineUDPSpec configures UDP edge learning of the baseline.
+type EdgeBaselineUDPSpec struct {
+	// Enabled learns UDP edges between home hosts, as well as TCP ones. It
+	// takes effect only with the baseline enabled, and only at start.
+	Enabled bool `json:"enabled"`
+}
+
 // EdgeBaselineSpec configures the learned edge baseline.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.hostPath) || self.enabled",message="hostPath is only for an enabled baseline"
@@ -357,6 +364,13 @@ type EdgeBaselineSpec struct {
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=604800
 	NewEdgeTTLSeconds *int64 `json:"newEdgeTTLSeconds,omitempty"`
+
+	// UDP turns on learning of UDP edges. Synapse keeps them in a second file
+	// beside the baseline file, with .udp added to its name. Set, it needs
+	// Synapse 0.8.11 or newer. Unset renders nothing.
+	//
+	// +optional
+	UDP *EdgeBaselineUDPSpec `json:"udp,omitempty"`
 
 	// HostPath is the node directory that holds the baseline file. Unset
 	// means /var/lib/synapse-operator/agents/<namespace>/<name>. It is a
