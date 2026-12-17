@@ -376,6 +376,38 @@ func TestRenderProxyConfig_TypedFields(t *testing.T) {
 		}
 	})
 
+	t.Run("clientIPHeader unset renders no client_ip_header", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig()})
+		wantAbsent(t, tree, "proxy.client_ip_header")
+	})
+
+	t.Run("clientIPHeader is rendered as written", func(t *testing.T) {
+		for _, name := range []string{"CF-Connecting-IP", "x-real-ip", "X_Edge.Addr~1", "A0z9!#$%&'*+-.^_`|~"} {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.ClientIPHeader = name
+			})})
+			wantAt(t, tree, "proxy.client_ip_header", name)
+		}
+	})
+
+	t.Run("a bad clientIPHeader is refused", func(t *testing.T) {
+		for _, name := range []string{"x-forwarded-for", "X-Forwarded-For", "X-FORWARDED-FOR", "not a header", "bad:name", "caf\u00e9", "a/b", "a,b", "(x)", "a\"b", "a\\b", "a;b", "a@b", "a[b", "a]b", "a{b", "a}b", "a<b", "a>b", "a=b", "a?b", "a\nb", "a\tb", "a\x00b"} {
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.ClientIPHeader = name
+			})})
+			if !errorAt(errs, field.ErrorTypeInvalid, "spec.clientIPHeader") || len(errs) != 1 {
+				t.Errorf("%q: got %v, want one Invalid error at spec.clientIPHeader", name, errs)
+			}
+		}
+	})
+
+	t.Run("the raw client_ip_header key is refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(rawConfig(`{"proxy":{"client_ip_header":"X-Real-IP"}}`))})
+		if !errorAt(errs, field.ErrorTypeForbidden, "spec.config.proxy.client_ip_header") {
+			t.Errorf("got %v, want a Forbidden error at spec.config.proxy.client_ip_header", errs)
+		}
+	})
+
 	t.Run("no proxyProtocol renders no proxy.protocol", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig()})
 		wantAbsent(t, tree, "proxy.protocol")
@@ -476,6 +508,7 @@ func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {
 		"proxy.tls_grade":                           `"unsafe"`,
 		"proxy.trusted_proxies":                     `["0.0.0.0/0"]`,
 		"proxy.protocol":                            `{"enabled": true}`,
+		"proxy.client_ip_header":                    `"X-Real-IP"`,
 		"proxy.server.threads":                      `4`,
 		"proxy.server.work_stealing":                `false`,
 		"proxy.server.upstream_keepalive_pool_size": `10`,

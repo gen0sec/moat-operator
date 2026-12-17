@@ -987,6 +987,21 @@ spec:
                         x-kubernetes-list-type: atomic
                     type: object
                 type: object
+              clientIPHeader:
+                description: |-
+                  ClientIPHeader names a request header that carries the client's address
+                  alone, set by a balancer or CDN in front of the proxy (CF-Connecting-IP,
+                  True-Client-IP, X-Real-IP). It takes Synapse 0.8.11 or newer, which no
+                  longer believes those headers unless one is named here. The header is
+                  believed only when the connecting peer is in trustedProxies, it appears
+                  once and its value is one IP address; otherwise the X-Forwarded-For
+                  chain decides. Set it only when every trusted proxy in front overwrites
+                  that header: one that passes it through lets a client choose its own
+                  address. It must be a valid HTTP header name, and X-Forwarded-For is
+                  refused.
+                maxLength: 256
+                minLength: 1
+                type: string
               config:
                 description: |-
                   Config holds Synapse settings the fields above do not model, in the

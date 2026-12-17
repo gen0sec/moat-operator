@@ -103,6 +103,7 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"proxy.tls_grade", "use spec.tls.grade"},
 	{"proxy.trusted_proxies", "use spec.trustedProxies"},
 	{"proxy.protocol", "use spec.proxyProtocol"},
+	{"proxy.client_ip_header", "use spec.clientIPHeader"},
 	{"proxy.server.threads", "use spec.server.threads"},
 	{"proxy.server.work_stealing", "use spec.server.workStealing"},
 	{"proxy.server.upstream_keepalive_pool_size", "use spec.server.upstreamKeepalivePoolSize"},
@@ -142,6 +143,12 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	for i, entry := range spec.TrustedProxies {
 		if !isAddressOrPrefix(entry) {
 			errs = append(errs, field.Invalid(specPath.Child("trustedProxies").Index(i), entry, "must be an IP address or a CIDR"))
+		}
+	}
+
+	if name := spec.ClientIPHeader; name != "" {
+		if msg := clientIPHeaderProblem(name); msg != "" {
+			errs = append(errs, field.Invalid(specPath.Child("clientIPHeader"), name, msg))
 		}
 	}
 
@@ -231,6 +238,9 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	}
 	if len(spec.TrustedProxies) > 0 {
 		setConfig(cfg, "proxy.trusted_proxies", spec.TrustedProxies)
+	}
+	if spec.ClientIPHeader != "" {
+		setConfig(cfg, "proxy.client_ip_header", spec.ClientIPHeader)
 	}
 	if pp := spec.ProxyProtocol; pp != nil {
 		setConfig(cfg, "proxy.protocol.enabled", pp.Enabled)
@@ -575,4 +585,23 @@ func isAddressOrPrefix(s string) bool {
 	// Synapse does not parse an address with a zone, such as fe80::1%eth0.
 	addr, err := netip.ParseAddr(s)
 	return err == nil && addr.Zone() == ""
+}
+
+// clientIPHeaderProblem says why Synapse refuses name as proxy.client_ip_header,
+// or returns "" when it accepts it. Synapse takes any HTTP header name (an
+// RFC 7230 token, whatever its case) except X-Forwarded-For.
+func clientIPHeaderProblem(name string) string {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return "must be a valid HTTP header name"
+		}
+	}
+	if strings.EqualFold(name, "X-Forwarded-For") {
+		return "X-Forwarded-For is walked as a chain and is not a single-IP header"
+	}
+	return ""
 }

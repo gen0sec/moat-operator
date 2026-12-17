@@ -139,6 +139,22 @@ type SynapseProxySpec struct {
 	// +kubebuilder:validation:items:MinLength=1
 	TrustedProxies []string `json:"trustedProxies,omitempty"`
 
+	// ClientIPHeader names a request header that carries the client's address
+	// alone, set by a balancer or CDN in front of the proxy (CF-Connecting-IP,
+	// True-Client-IP, X-Real-IP). It takes Synapse 0.8.11 or newer, which no
+	// longer believes those headers unless one is named here. The header is
+	// believed only when the connecting peer is in trustedProxies, it appears
+	// once and its value is one IP address; otherwise the X-Forwarded-For
+	// chain decides. Set it only when every trusted proxy in front overwrites
+	// that header: one that passes it through lets a client choose its own
+	// address. It must be a valid HTTP header name, and X-Forwarded-For is
+	// refused.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ClientIPHeader string `json:"clientIPHeader,omitempty"`
+
 	// ProxyProtocol makes the proxy read a PROXY protocol header (v1 or v2) at
 	// the start of every connection, before the TLS handshake. Turn it on when
 	// a layer 4 load balancer in front of the proxy sends one, so the proxy
