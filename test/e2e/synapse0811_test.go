@@ -201,13 +201,13 @@ func TestSynapse0811RoutesCheckCertificates(t *testing.T) {
 
 // peerAddress is the address the proxy sees the test's connections come
 // from: with no trusted proxy, the address the back-end is sent is that of
-// the peer.
-func (c *cluster) peerAddress(t *testing.T) string {
+// the peer. host is a host the proxy routes to the shop back-end.
+func (c *cluster) peerAddress(t *testing.T, host string) string {
 	t.Helper()
 	var peer string
 	same := 0
 	eventually(t, afterASync, "the back-end is sent one steady peer address", func() string {
-		a, err := c.get("http", pbHost)
+		a, err := c.get("http", host)
 		if err != nil {
 			return err.Error()
 		}
@@ -262,7 +262,7 @@ func TestSynapse0811ProxyProtocolTrust(t *testing.T) {
 	ing := ingress("peer", className, pbHost, "shop")
 	c.create(t, ing)
 	eventually(t, afterASync, "the proxy becomes ready", c.ready)
-	peer := c.peerAddress(t)
+	peer := c.peerAddress(t, pbHost)
 	t.Logf("the proxy sees the peer %s", peer)
 
 	t.Run("enabled with no trusted source, the header is not believed", func(t *testing.T) {
@@ -370,7 +370,7 @@ func TestSynapse0811ClientIPHeader(t *testing.T) {
 	c.startRoutedProxy(t, logLevel("info"))
 	c.create(t, ingress("peer", className, pbHost, "shop"))
 	eventually(t, afterASync, "the proxy becomes ready", c.ready)
-	peer := c.peerAddress(t)
+	peer := c.peerAddress(t, pbHost)
 	t.Logf("the proxy sees the peer %s", peer)
 
 	t.Run("without clientIPHeader the header is ignored", func(t *testing.T) {
