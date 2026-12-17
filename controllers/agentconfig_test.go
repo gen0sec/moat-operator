@@ -290,6 +290,41 @@ func TestRenderAgentConfig_EdgeBaseline(t *testing.T) {
 		wantAt(t, tree, "east_west.other", float64(1))
 		wantAt(t, tree, keys+"enabled", true)
 	})
+	t.Run("udp unset renders no udp key", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))})
+		wantAbsent(t, tree, keys+"udp")
+	})
+	t.Run("udp true and false render", func(t *testing.T) {
+		for _, on := range []bool{true, false} {
+			tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{
+				Enabled: true, UDP: &synapsev1alpha1.EdgeBaselineUDPSpec{Enabled: on}}))})
+			wantAt(t, tree, keys+"udp.enabled", on)
+			wantAt(t, tree, keys+"enabled", true)
+		}
+	})
+	t.Run("udp renders nothing with the baseline disabled", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{
+			Enabled: false, UDP: &synapsev1alpha1.EdgeBaselineUDPSpec{Enabled: true}}))})
+		wantAbsent(t, tree, keys+"udp")
+	})
+	t.Run("a raw udp key is refused only while udp is set", func(t *testing.T) {
+		raw := agentRawConfig(`{"east_west": {"baseline": {"udp": {"enabled": true}}}}`)
+		_, err := RenderAgentConfig(AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{
+			Enabled: true, UDP: &synapsev1alpha1.EdgeBaselineUDPSpec{}}), raw)})
+		if err == nil || !strings.Contains(err.Error(), "spec.config.east_west.baseline.udp.enabled") || !strings.Contains(err.Error(), "spec.eastWest.baseline.udp") {
+			t.Fatalf("err = %v, want it to name the key and spec.eastWest.baseline.udp", err)
+		}
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}), raw)})
+		wantAt(t, tree, keys+"udp.enabled", true)
+	})
+	t.Run("udp moves RestartHash", func(t *testing.T) {
+		base := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))})
+		out := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{
+			Enabled: true, UDP: &synapsev1alpha1.EdgeBaselineUDPSpec{Enabled: true}}))})
+		if out.RestartHash == base.RestartHash || out.Hash == base.Hash {
+			t.Error("the hashes did not change")
+		}
+	})
 	t.Run("every key moves RestartHash", func(t *testing.T) {
 		base := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))})
 		for name, b := range map[string]synapsev1alpha1.EdgeBaselineSpec{

@@ -211,6 +211,11 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 			{"east_west.baseline.learning_secs", hint},
 			{"east_west.baseline.new_edge_ttl_secs", hint},
 		}, raw, specPath.Child("config"))...)
+		if agentBaseline(spec).UDP != nil {
+			errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+				{"east_west.baseline.udp.enabled", "use spec.eastWest.baseline.udp instead, or unset it"},
+			}, raw, specPath.Child("config"))...)
+		}
 	}
 
 	// Owned only while the field is set, like the baseline above.
@@ -353,6 +358,9 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 			}
 			if b.NewEdgeTTLSeconds != nil {
 				setConfig(cfg, "east_west.baseline.new_edge_ttl_secs", *b.NewEdgeTTLSeconds)
+			}
+			if b.UDP != nil {
+				setConfig(cfg, "east_west.baseline.udp.enabled", b.UDP.Enabled)
 			}
 		}
 	}

@@ -58,6 +58,8 @@ const (
 	cleanupMount = "/baseline"
 	// baselineFile is the name of the baseline file in its directory.
 	baselineFile = "edge-baseline.bin"
+	// baselineFileUDP is the UDP edge file: Synapse adds .udp to the baseline path.
+	baselineFileUDP = baselineFile + ".udp"
 )
 
 // agentCleanupWanted is true when the agent asks for its baseline file to be
@@ -373,8 +375,8 @@ func buildCleanupJob(agent *synapsev1alpha1.SynapseAgent, node, image string) *b
 	dir := agentBaselineHostDir(agent)
 	// The default directory is the operator's own, so the agent's directory
 	// in it goes. A path the user chose is not the operator's to remove: only
-	// the file in it.
-	args := []string{"-f", "--", baselineFile}
+	// the two files in it.
+	args := []string{"-f", "--", baselineFile, baselineFileUDP}
 	if b := agentBaseline(&agent.Spec); b == nil || b.HostPath == "" {
 		dir = agentBaselineRoot
 		args = []string{"-rf", "--", agent.Namespace + "/" + agent.Name}
