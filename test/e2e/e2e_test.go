@@ -1246,10 +1246,14 @@ func TestSynapseProxy(t *testing.T) {
 			}
 		}
 
+		// Synapse 0.8.11 answers 400 to a PROXY header from a peer that is
+		// not trusted, so the test's own peer is. This suite needs 0.8.11
+		// or newer.
+		peer := c.peerAddress(t, shopHost)
 		before := c.deployment(t)
 		oldConfig, oldPods := configSecret(before), c.pods(t)
 		c.edit(t, func(s *synapsev1alpha1.SynapseProxySpec) {
-			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TimeoutMs: ptrTo(int32(2000))}
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TimeoutMs: ptrTo(int32(2000)), TrustedSources: []string{peer + "/32"}}
 		})
 		eventually(t, afterASync, "a connection with a PROXY header is served", func() string {
 			if reason := c.rolledOut(oldConfig, oldPods); reason != "" {
