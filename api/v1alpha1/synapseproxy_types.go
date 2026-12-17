@@ -425,6 +425,33 @@ type RouteDefaultsSpec struct {
 	//
 	// +optional
 	CircuitBreaker *bool `json:"circuitBreaker,omitempty"`
+
+	// PassiveHealth sets how a server that keeps failing to connect is
+	// passed over, for every route. Unset, Synapse's own default holds: 3
+	// connect failures in a row, then 30 seconds out. It takes Synapse
+	// 0.8.11 or newer.
+	//
+	// +optional
+	PassiveHealth *PassiveHealthSpec `json:"passiveHealth,omitempty"`
+}
+
+// PassiveHealthSpec is the proxy-wide passive health of the back-end servers.
+// An unset field leaves Synapse's own default.
+type PassiveHealthSpec struct {
+	// MaxConnectFailures is how many connect failures in a row pass a
+	// server over. 0 turns passive health off.
+	//
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxConnectFailures *int32 `json:"maxConnectFailures,omitempty"`
+
+	// EjectionSecs is how long a passed-over server is skipped, in seconds.
+	// Synapse refuses more than a day.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	EjectionSecs *int32 `json:"ejectionSecs,omitempty"`
 }
 
 // HSTSSpec is the proxy-wide Strict-Transport-Security policy.

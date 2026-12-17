@@ -146,6 +146,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if d := proxy.Spec.RouteDefaults; d != nil {
 		render.DefaultForwardedFor, render.DefaultCircuitBreaker = d.ForwardedFor, d.CircuitBreaker
+		if ph := d.PassiveHealth; ph != nil {
+			render.DefaultPassiveHealth = &passiveHealth{maxConnectFailures: ph.MaxConnectFailures, ejectionSecs: ph.EjectionSecs}
+		}
 	}
 	if proxy.Spec.ResponsePages != nil {
 		if render.ResponsePages, err = r.acceptedResponsePages(ctx, &proxy); err != nil {

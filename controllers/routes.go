@@ -226,7 +226,9 @@ type renderModel struct {
 	// defaultForwardedFor and defaultCircuitBreaker are the proxy-wide
 	// switches, for a route that does not say its own. nil ⇒ none.
 	defaultForwardedFor, defaultCircuitBreaker *bool
-	sticky                                     bool
+	// defaultPassiveHealth is the proxy-wide `passive_health`. nil ⇒ none.
+	defaultPassiveHealth *passiveHealth
+	sticky               bool
 	// stickySecretFile is where the proxy mounts the signing key for sticky
 	// sessions. Empty, there is none and sticky sessions are not written.
 	stickySecretFile string
@@ -1357,6 +1359,9 @@ func renderUpstreamsV2(m *renderModel) string {
 	if m.hsts != nil {
 		writeHSTS(&b, "", *m.hsts)
 	}
+	if m.defaultPassiveHealth != nil {
+		writePassiveHealth(&b, "", *m.defaultPassiveHealth)
+	}
 	if t := m.defaultTLS; t != nil {
 		b.WriteString("upstream_tls:\n")
 		writeUpstreamTLSFields(&b, "  ", t)
@@ -1630,4 +1635,29 @@ func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bo
 		}
 	}
 	return forwardedFor, circuitBreaker, refused
+}
+
+// passiveHealth is a `passive_health` block of the routes file. A nil knob is
+// not written, so Synapse's own value (or the level above) holds. Synapse
+// takes the block at the top, on a host and on a route; write it with
+// writePassiveHealth at the indent of the level.
+type passiveHealth struct {
+	maxConnectFailures *int32
+	ejectionSecs       *int32
+}
+
+func (p passiveHealth) empty() bool { return p.maxConnectFailures == nil && p.ejectionSecs == nil }
+
+// writePassiveHealth writes p under indent, and nothing for an empty p.
+func writePassiveHealth(b *strings.Builder, indent string, p passiveHealth) {
+	if p.empty() {
+		return
+	}
+	fmt.Fprintf(b, "%spassive_health:\n", indent)
+	if p.maxConnectFailures != nil {
+		fmt.Fprintf(b, "%s  max_connect_failures: %d\n", indent, *p.maxConnectFailures)
+	}
+	if p.ejectionSecs != nil {
+		fmt.Fprintf(b, "%s  ejection_secs: %d\n", indent, *p.ejectionSecs)
+	}
 }

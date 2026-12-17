@@ -859,6 +859,58 @@ func TestSynapseProxy_RouteDefaults(t *testing.T) {
 	}
 }
 
+// passiveHealth is stored, and its bounds are those Synapse accepts.
+func TestSynapseProxy_RouteDefaultsPassiveHealth(t *testing.T) {
+	ok := map[string]*v1alpha1.PassiveHealthSpec{
+		"both":          {MaxConnectFailures: ptr.To(int32(5)), EjectionSecs: ptr.To(int32(60))},
+		"zero failures": {MaxConnectFailures: ptr.To(int32(0))},
+		"one second":    {EjectionSecs: ptr.To(int32(1))},
+		"a day":         {EjectionSecs: ptr.To(int32(86400))},
+		"empty":         {},
+	}
+	for name, want := range ok {
+		t.Run("accepts "+name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = &v1alpha1.RouteDefaultsSpec{PassiveHealth: want}
+			if err := k8s.Create(context.Background(), p); err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			defer func() { _ = k8s.Delete(context.Background(), p) }()
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			g := got.Spec.RouteDefaults.PassiveHealth
+			if g == nil {
+				t.Fatal("passiveHealth was not stored")
+			}
+			same := func(a, b *int32) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+			if !same(g.MaxConnectFailures, want.MaxConnectFailures) || !same(g.EjectionSecs, want.EjectionSecs) {
+				t.Errorf("stored %+v, want %+v", g, want)
+			}
+		})
+	}
+	bad := map[string]*v1alpha1.PassiveHealthSpec{
+		"negative failures": {MaxConnectFailures: ptr.To(int32(-1))},
+		"zero seconds":      {EjectionSecs: ptr.To(int32(0))},
+		"over a day":        {EjectionSecs: ptr.To(int32(86401))},
+	}
+	for name, spec := range bad {
+		t.Run("refuses "+name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = &v1alpha1.RouteDefaultsSpec{PassiveHealth: spec}
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("error is not Invalid: %v", err)
+			}
+		})
+	}
+}
+
 func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
 	return &v1alpha1.SnippetPhase{ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap}, Keys: keys}
 }

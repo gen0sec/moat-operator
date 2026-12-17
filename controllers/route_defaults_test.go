@@ -225,3 +225,62 @@ func TestRouteDefaults_TheOlderModesWriteNone(t *testing.T) {
 		t.Errorf("an older mode writes a switch:\n%s", rendered)
 	}
 }
+
+// passive_health is written at the top of the routes file, only for a field
+// that is set, and each knob alone.
+func TestRouteDefaults_PassiveHealth(t *testing.T) {
+	cases := []struct {
+		name     string
+		defaults *synapsev1alpha1.RouteDefaultsSpec
+		failures *uint32
+		secs     *uint64
+	}{
+		{"unset", nil, nil, nil},
+		{"routeDefaults without it", &synapsev1alpha1.RouteDefaultsSpec{ForwardedFor: ptr(false)}, nil, nil},
+		{"empty passiveHealth", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{}}, nil, nil},
+		{"both", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(5)), EjectionSecs: ptr(int32(60))}}, ptr(uint32(5)), ptr(uint64(60))},
+		{"failures only", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(7))}}, ptr(uint32(7)), nil},
+		{"seconds only", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{EjectionSecs: ptr(int32(86400))}}, nil, ptr(uint64(86400))},
+		{"zero failures turns it off", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(0))}}, ptr(uint32(0)), nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rendered, doc := proxyRoutes(t, c.defaults, publicIngress("shop", "shop.example.com", "/"))
+			ph := doc.PassiveHealth
+			if c.failures == nil && c.secs == nil {
+				if ph != nil || strings.Contains(rendered, "passive_health") {
+					t.Fatalf("passive_health written, want none:\n%s", rendered)
+				}
+				return
+			}
+			if ph == nil {
+				t.Fatalf("passive_health missing:\n%s", rendered)
+			}
+			if (ph.MaxConnectFailures == nil) != (c.failures == nil) || (c.failures != nil && *ph.MaxConnectFailures != *c.failures) {
+				t.Errorf("max_connect_failures is %v, want %v", ph.MaxConnectFailures, c.failures)
+			}
+			if (ph.EjectionSecs == nil) != (c.secs == nil) || (c.secs != nil && *ph.EjectionSecs != *c.secs) {
+				t.Errorf("ejection_secs is %v, want %v", ph.EjectionSecs, c.secs)
+			}
+			if n := strings.Count(rendered, "passive_health:"); n != 1 {
+				t.Errorf("passive_health written %d times, want once:\n%s", n, rendered)
+			}
+		})
+	}
+}
+
+// The setting does not touch what the routes say.
+func TestRouteDefaults_PassiveHealthLeavesRoutesAlone(t *testing.T) {
+	ing := publicIngress("shop", "shop.example.com", "/")
+	unset, _ := proxyRoutes(t, nil, ing)
+	set, _ := proxyRoutes(t, &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(5))}}, ing)
+	var kept []string
+	for _, l := range strings.Split(set, "\n") {
+		if !strings.HasPrefix(l, "passive_health:") && !strings.HasPrefix(l, "  max_connect_failures:") {
+			kept = append(kept, l)
+		}
+	}
+	if strings.Join(kept, "\n") != unset {
+		t.Errorf("setting passiveHealth changed more than its own key:\nunset:\n%s\nset:\n%s", unset, set)
+	}
+}
