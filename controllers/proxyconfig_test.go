@@ -382,7 +382,7 @@ func TestRenderProxyConfig_TypedFields(t *testing.T) {
 	})
 
 	t.Run("clientIPHeader is rendered as written", func(t *testing.T) {
-		for _, name := range []string{"CF-Connecting-IP", "x-real-ip", "X_Edge.Addr~1"} {
+		for _, name := range []string{"CF-Connecting-IP", "x-real-ip", "X_Edge.Addr~1", "A0z9!#$%&'*+-.^_`|~"} {
 			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
 				s.ClientIPHeader = name
 			})})
@@ -391,7 +391,7 @@ func TestRenderProxyConfig_TypedFields(t *testing.T) {
 	})
 
 	t.Run("a bad clientIPHeader is refused", func(t *testing.T) {
-		for _, name := range []string{"x-forwarded-for", "X-Forwarded-For", "X-FORWARDED-FOR", "not a header", "bad:name", "caf\u00e9", "a/b", "a,b", "(x)"} {
+		for _, name := range []string{"x-forwarded-for", "X-Forwarded-For", "X-FORWARDED-FOR", "not a header", "bad:name", "caf\u00e9", "a/b", "a,b", "(x)", "a\"b", "a\\b", "a;b", "a@b", "a[b", "a]b", "a{b", "a}b", "a<b", "a>b", "a=b", "a?b", "a\nb", "a\tb", "a\x00b"} {
 			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
 				s.ClientIPHeader = name
 			})})
