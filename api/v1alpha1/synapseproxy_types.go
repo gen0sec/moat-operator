@@ -155,6 +155,16 @@ type SynapseProxySpec struct {
 	// +kubebuilder:validation:MaxLength=256
 	ClientIPHeader string `json:"clientIPHeader,omitempty"`
 
+	// TLSHandshakeTimeoutMs bounds how long a TLS handshake on a terminating
+	// listener may take, in milliseconds. A client that stalls longer is
+	// closed. It takes Synapse 0.8.11 or newer. Empty leaves Synapse's default
+	// of 10000.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=100
+	// +kubebuilder:validation:Maximum=60000
+	TLSHandshakeTimeoutMs *int32 `json:"tlsHandshakeTimeoutMs,omitempty"`
+
 	// ProxyProtocol makes the proxy read a PROXY protocol header (v1 or v2) at
 	// the start of every connection, before the TLS handshake. Turn it on when
 	// a layer 4 load balancer in front of the proxy sends one, so the proxy
@@ -403,6 +413,43 @@ type LoggingSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum=error;warn;info;debug;trace
 	Level string `json:"level,omitempty"`
+
+	// RedactQueryParams lists the query parameter names whose values are
+	// logged as [REDACTED], compared case-insensitively. Unset keeps Synapse's
+	// built-in list (api_key, token, password, secret, signature, session and
+	// similar). A list replaces the built-in one, and an empty list turns
+	// masking off. It takes Synapse 0.8.11 or newer.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	RedactQueryParams *[]string `json:"redactQueryParams,omitempty"`
+
+	// AccessLog samples the access-log records the local sinks write.
+	//
+	// +optional
+	AccessLog *AccessLogSpec `json:"accessLog,omitempty"`
+}
+
+// AccessLogSpec samples the access log on the local sinks: stdout, the log
+// file, syslog and CEF. It does not touch what goes to the platform. Synapse
+// reads it at start. It takes Synapse 0.8.11 or newer.
+type AccessLogSpec struct {
+	// SampleRate is the share of records written, as a decimal from 0 to 1
+	// ("0.1" keeps one in ten). Empty leaves Synapse's default of 1, which
+	// writes every record.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?|\.[0-9]+)$`
+	SampleRate string `json:"sampleRate,omitempty"`
+
+	// AlwaysKeepErrors writes every record with a status of 400 to 599
+	// whatever the sample rate. Empty leaves Synapse's default, true.
+	//
+	// +optional
+	AlwaysKeepErrors *bool `json:"alwaysKeepErrors,omitempty"`
 }
 
 // PlatformSpec connects the proxy to the Gen0Sec platform.

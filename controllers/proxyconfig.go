@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -104,6 +105,7 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"proxy.trusted_proxies", "use spec.trustedProxies"},
 	{"proxy.protocol", "use spec.proxyProtocol"},
 	{"proxy.client_ip_header", "use spec.clientIPHeader"},
+	{"proxy.tls_handshake_timeout_ms", "use spec.tlsHandshakeTimeoutMs"},
 	{"proxy.server.threads", "use spec.server.threads"},
 	{"proxy.server.work_stealing", "use spec.server.workStealing"},
 	{"proxy.server.upstream_keepalive_pool_size", "use spec.server.upstreamKeepalivePoolSize"},
@@ -111,6 +113,9 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"tags", "use spec.tags"},
 	{"exclude_tags", "use spec.excludeTags"},
 	{"logging.level", "use spec.logging.level"},
+	{"logging.redact_query_params", "use spec.logging.redactQueryParams"},
+	{"logging.access_log.sample_rate", "use spec.logging.accessLog.sampleRate"},
+	{"logging.access_log.always_keep_errors", "use spec.logging.accessLog.alwaysKeepErrors"},
 	{"platform.api_key", "use spec.platform.apiKeySecretRef"},
 	// Aliases Synapse accepts for the two sections above. Beside the
 	// operator's own `proxy` and `platform` they would be a duplicate key.
@@ -149,6 +154,30 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	if name := spec.ClientIPHeader; name != "" {
 		if msg := clientIPHeaderProblem(name); msg != "" {
 			errs = append(errs, field.Invalid(specPath.Child("clientIPHeader"), name, msg))
+		}
+	}
+
+	if ms := spec.TLSHandshakeTimeoutMs; ms != nil && (*ms < minTLSHandshakeTimeoutMs || *ms > maxTLSHandshakeTimeoutMs) {
+		errs = append(errs, field.Invalid(specPath.Child("tlsHandshakeTimeoutMs"), *ms,
+			fmt.Sprintf("must be between %d and %d (milliseconds)", minTLSHandshakeTimeoutMs, maxTLSHandshakeTimeoutMs)))
+	}
+
+	var sampleRate float64
+	if lg := spec.Logging; lg != nil {
+		if names := lg.RedactQueryParams; names != nil {
+			for i, name := range *names {
+				if strings.TrimSpace(name) == "" {
+					errs = append(errs, field.Invalid(specPath.Child("logging", "redactQueryParams").Index(i), name,
+						"must not be blank: Synapse drops a blank name, so it would only look like a mask"))
+				}
+			}
+		}
+		if al := lg.AccessLog; al != nil && al.SampleRate != "" {
+			rate, msg := parseSampleRate(al.SampleRate)
+			if msg != "" {
+				errs = append(errs, field.Invalid(specPath.Child("logging", "accessLog", "sampleRate"), al.SampleRate, msg))
+			}
+			sampleRate = rate
 		}
 	}
 
@@ -242,6 +271,9 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	if spec.ClientIPHeader != "" {
 		setConfig(cfg, "proxy.client_ip_header", spec.ClientIPHeader)
 	}
+	if ms := spec.TLSHandshakeTimeoutMs; ms != nil {
+		setConfig(cfg, "proxy.tls_handshake_timeout_ms", int64(*ms))
+	}
 	if pp := spec.ProxyProtocol; pp != nil {
 		setConfig(cfg, "proxy.protocol.enabled", pp.Enabled)
 		if pp.Enabled && pp.TimeoutMs != nil {
@@ -281,8 +313,21 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		}
 		setSnippetSettings(cfg, snippetSettings(sn.SnippetSettings, sn.AccessByAxon, sn.FlowByAxon))
 	}
-	if spec.Logging != nil && spec.Logging.Level != "" {
-		setConfig(cfg, "logging.level", spec.Logging.Level)
+	if lg := spec.Logging; lg != nil {
+		if lg.Level != "" {
+			setConfig(cfg, "logging.level", lg.Level)
+		}
+		if names := lg.RedactQueryParams; names != nil {
+			setConfig(cfg, "logging.redact_query_params", append([]string{}, *names...))
+		}
+		if al := lg.AccessLog; al != nil {
+			if al.SampleRate != "" {
+				setConfig(cfg, "logging.access_log.sample_rate", sampleRate)
+			}
+			if al.AlwaysKeepErrors != nil {
+				setConfig(cfg, "logging.access_log.always_keep_errors", *al.AlwaysKeepErrors)
+			}
+		}
 	}
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
@@ -604,4 +649,26 @@ func clientIPHeaderProblem(name string) string {
 		return "X-Forwarded-For is walked as a chain and is not a single-IP header"
 	}
 	return ""
+}
+
+const (
+	minTLSHandshakeTimeoutMs = 100
+	maxTLSHandshakeTimeoutMs = 60000
+)
+
+// sampleRatePattern is a plain decimal: no sign, exponent, hex, separator,
+// NaN or Inf.
+var sampleRatePattern = regexp.MustCompile(`^([0-9]+(\.[0-9]+)?|\.[0-9]+)$`)
+
+// parseSampleRate reads logging.access_log.sample_rate, which Synapse takes
+// in 0.0 to 1.0. It returns why s is refused, or "".
+func parseSampleRate(s string) (float64, string) {
+	if !sampleRatePattern.MatchString(s) {
+		return 0, "must be a decimal number from 0 to 1, such as 0.1"
+	}
+	rate, err := strconv.ParseFloat(s, 64)
+	if err != nil || rate < 0 || rate > 1 {
+		return 0, "must be between 0 and 1"
+	}
+	return rate, ""
 }

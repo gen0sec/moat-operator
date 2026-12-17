@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -408,6 +409,129 @@ func TestRenderProxyConfig_TypedFields(t *testing.T) {
 		}
 	})
 
+	t.Run("tlsHandshakeTimeoutMs unset renders nothing", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig()})
+		wantAbsent(t, tree, "proxy.tls_handshake_timeout_ms")
+	})
+
+	t.Run("tlsHandshakeTimeoutMs is rendered inside Synapse's bounds", func(t *testing.T) {
+		for _, ms := range []int32{100, 10000, 60000} {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.TLSHandshakeTimeoutMs = &ms
+			})})
+			wantAt(t, tree, "proxy.tls_handshake_timeout_ms", float64(ms))
+		}
+	})
+
+	t.Run("tlsHandshakeTimeoutMs outside 100..60000 is refused", func(t *testing.T) {
+		for _, ms := range []int32{-1, 0, 99, 60001} {
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.TLSHandshakeTimeoutMs = &ms
+			})})
+			if !errorAt(errs, field.ErrorTypeInvalid, "spec.tlsHandshakeTimeoutMs") || len(errs) != 1 {
+				t.Errorf("%d: got %v, want one Invalid error at spec.tlsHandshakeTimeoutMs", ms, errs)
+			}
+		}
+	})
+
+	t.Run("unset logging fields render no logging keys beyond level", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.Logging = &synapsev1alpha1.LoggingSpec{Level: "info"}
+		})})
+		wantAbsent(t, tree, "logging.redact_query_params")
+		wantAbsent(t, tree, "logging.access_log")
+	})
+
+	t.Run("redactQueryParams is tri-state", func(t *testing.T) {
+		withList := func(list *[]string) map[string]any {
+			return renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.Logging = &synapsev1alpha1.LoggingSpec{RedactQueryParams: list}
+			})})
+		}
+		wantAbsent(t, withList(nil), "logging.redact_query_params")
+
+		empty := []string{}
+		got, ok := at(withList(&empty), "logging.redact_query_params")
+		if list, isList := got.([]any); !ok || !isList || len(list) != 0 {
+			t.Errorf("empty list: logging.redact_query_params = %#v (present %v), want []", got, ok)
+		}
+
+		names := []string{"api_key", "X-Session"}
+		got, _ = at(withList(&names), "logging.redact_query_params")
+		if !reflect.DeepEqual(got, []any{"api_key", "X-Session"}) {
+			t.Errorf("logging.redact_query_params = %#v, want the entries as written", got)
+		}
+	})
+
+	t.Run("a blank redactQueryParams entry is refused", func(t *testing.T) {
+		for _, entry := range []string{"", " ", "\t", " \n "} {
+			names := []string{"token", entry}
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.Logging = &synapsev1alpha1.LoggingSpec{RedactQueryParams: &names}
+			})})
+			if !errorAt(errs, field.ErrorTypeInvalid, "spec.logging.redactQueryParams[1]") || len(errs) != 1 {
+				t.Errorf("%q: got %v, want one Invalid error at spec.logging.redactQueryParams[1]", entry, errs)
+			}
+		}
+	})
+
+	t.Run("accessLog sampleRate is rendered as a number", func(t *testing.T) {
+		for rate, want := range map[string]float64{"0": 0, "0.0": 0, "1": 1, "1.0": 1, "0.5": 0.5, "0.25": 0.25, ".5": 0.5, "0.000001": 0.000001, "1.000": 1} {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.Logging = &synapsev1alpha1.LoggingSpec{AccessLog: &synapsev1alpha1.AccessLogSpec{SampleRate: rate}}
+			})})
+			wantAt(t, tree, "logging.access_log.sample_rate", want)
+			wantAbsent(t, tree, "logging.access_log.always_keep_errors")
+		}
+	})
+
+	t.Run("a bad accessLog sampleRate is refused", func(t *testing.T) {
+		for _, rate := range []string{"-0.1", "-0", "1.1", "2", "abc", "NaN", "nan", "Inf", "+Inf", "-Inf", "inf", "1e-1", "0x1p-2", "1_0", "+0.5", "0.5 ", " 0.5", "0,5", "1.", ".", "99999999999999999999"} {
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.Logging = &synapsev1alpha1.LoggingSpec{AccessLog: &synapsev1alpha1.AccessLogSpec{SampleRate: rate}}
+			})})
+			if !errorAt(errs, field.ErrorTypeInvalid, "spec.logging.accessLog.sampleRate") || len(errs) != 1 {
+				t.Errorf("%q: got %v, want one Invalid error at spec.logging.accessLog.sampleRate", rate, errs)
+			}
+		}
+	})
+
+	t.Run("accessLog alwaysKeepErrors renders true and false", func(t *testing.T) {
+		for _, v := range []bool{true, false} {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.Logging = &synapsev1alpha1.LoggingSpec{AccessLog: &synapsev1alpha1.AccessLogSpec{AlwaysKeepErrors: &v}}
+			})})
+			wantAt(t, tree, "logging.access_log.always_keep_errors", v)
+			wantAbsent(t, tree, "logging.access_log.sample_rate")
+		}
+	})
+
+	t.Run("an empty accessLog renders nothing", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.Logging = &synapsev1alpha1.LoggingSpec{AccessLog: &synapsev1alpha1.AccessLogSpec{}}
+		})})
+		wantAbsent(t, tree, "logging.access_log")
+	})
+
+	t.Run("raw access_log keys the operator does not own are kept", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(`{"logging":{"access_log":{"future_key":7}}}`))})
+		wantAt(t, tree, "logging.access_log.future_key", float64(7))
+	})
+
+	t.Run("the raw keys of the new fields are refused", func(t *testing.T) {
+		for path, doc := range map[string]string{
+			"proxy.tls_handshake_timeout_ms":        `{"proxy":{"tls_handshake_timeout_ms":500}}`,
+			"logging.redact_query_params":           `{"logging":{"redact_query_params":[]}}`,
+			"logging.access_log.sample_rate":        `{"logging":{"access_log":{"sample_rate":0.5}}}`,
+			"logging.access_log.always_keep_errors": `{"logging":{"access_log":{"always_keep_errors":false}}}`,
+		} {
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(rawConfig(doc))})
+			if !errorAt(errs, field.ErrorTypeForbidden, "spec.config."+path) {
+				t.Errorf("%s: got %v, want a Forbidden error", path, errs)
+			}
+		}
+	})
+
 	t.Run("no proxyProtocol renders no proxy.protocol", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig()})
 		wantAbsent(t, tree, "proxy.protocol")
@@ -509,6 +633,7 @@ func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {
 		"proxy.trusted_proxies":                     `["0.0.0.0/0"]`,
 		"proxy.protocol":                            `{"enabled": true}`,
 		"proxy.client_ip_header":                    `"X-Real-IP"`,
+		"proxy.tls_handshake_timeout_ms":            `500`,
 		"proxy.server.threads":                      `4`,
 		"proxy.server.work_stealing":                `false`,
 		"proxy.server.upstream_keepalive_pool_size": `10`,
@@ -516,6 +641,9 @@ func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {
 		"tags":                                      `["a"]`,
 		"exclude_tags":                              `["a"]`,
 		"logging.level":                             `"trace"`,
+		"logging.redact_query_params":               `[]`,
+		"logging.access_log.sample_rate":            `0.5`,
+		"logging.access_log.always_keep_errors":     `false`,
 		"platform.api_key":                          `"plaintext"`,
 		"pingora":                                   `{}`,
 		"arxignis":                                  `{}`,
