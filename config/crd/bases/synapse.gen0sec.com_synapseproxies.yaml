@@ -1199,6 +1199,24 @@ spec:
               logging:
                 description: Logging configures the proxy's own logs.
                 properties:
+                  accessLog:
+                    description: AccessLog samples the access-log records the local
+                      sinks write.
+                    properties:
+                      alwaysKeepErrors:
+                        description: |-
+                          AlwaysKeepErrors writes every record with a status of 400 to 599
+                          whatever the sample rate. Empty leaves Synapse's default, true.
+                        type: boolean
+                      sampleRate:
+                        description: |-
+                          SampleRate is the share of records written, as a decimal from 0 to 1
+                          ("0.1" keeps one in ten). Empty leaves Synapse's default of 1, which
+                          writes every record.
+                        maxLength: 32
+                        pattern: ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$
+                        type: string
+                    type: object
                   level:
                     description: Level is the minimum severity logged. Empty leaves
                       Synapse's default.
@@ -1209,6 +1227,19 @@ spec:
                     - debug
                     - trace
                     type: string
+                  redactQueryParams:
+                    description: |-
+                      RedactQueryParams lists the query parameter names whose values are
+                      logged as [REDACTED], compared case-insensitively. Unset keeps Synapse's
+                      built-in list (api_key, token, password, secret, signature, session and
+                      similar). A list replaces the built-in one, and an empty list turns
+                      masking off. It takes Synapse 0.8.11 or newer.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 256
+                    type: array
                 type: object
               nodeSelector:
                 additionalProperties:
@@ -2317,6 +2348,16 @@ spec:
                     - medium
                     type: string
                 type: object
+              tlsHandshakeTimeoutMs:
+                description: |-
+                  TLSHandshakeTimeoutMs bounds how long a TLS handshake on a terminating
+                  listener may take, in milliseconds. A client that stalls longer is
+                  closed. It takes Synapse 0.8.11 or newer. Empty leaves Synapse's default
+                  of 10000.
+                format: int32
+                maximum: 60000
+                minimum: 100
+                type: integer
               tolerations:
                 description: Tolerations are the taints the proxy pods tolerate.
                 items:
