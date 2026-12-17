@@ -849,6 +849,7 @@ type ruleSet struct {
 type connSettings struct {
 	http2, forceHTTPS, healthcheck, disableAccessLog             *bool
 	connectTimeout, readTimeout, writeTimeout, idleTimeout, body *uint64
+	passiveHealth                                                passiveHealth
 }
 
 // routeAnnotations reads the annotations of rt that a route of a SynapseProxy
@@ -858,7 +859,7 @@ func routeAnnotations(rt *gwv1.HTTPRoute) (conn connSettings, refused []string) 
 	conn = connSettings{
 		http2: a.http2, forceHTTPS: a.forceHTTPS, healthcheck: a.healthcheck, disableAccessLog: a.disableAccessLog,
 		connectTimeout: a.connectTimeout, readTimeout: a.readTimeout, writeTimeout: a.writeTimeout, idleTimeout: a.idleTimeout,
-		body: a.maxBodySize,
+		body: a.maxBodySize, passiveHealth: a.passiveHealth,
 	}
 	if a.passthrough {
 		refused = append(refused, "ssl-passthrough: use a TLSRoute to pass TLS through")
@@ -913,6 +914,10 @@ func routeAnnotationEvents(a annSettings) []gwEvent {
 	for _, refused := range a.upstreamTLS.refused {
 		out = append(out, gwEvent{"InvalidUpstreamTLS", fmt.Sprintf(
 			"annotation %s cannot be used; the route keeps the default", refused)})
+	}
+	for _, refused := range a.passiveHealthRefused {
+		out = append(out, gwEvent{"InvalidRouteSetting", fmt.Sprintf(
+			"annotation %s is not an integer in range; the route keeps the default", refused)})
 	}
 	return out
 }
@@ -1414,6 +1419,7 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) (map[types.Namespaced
 		c := mt.conn
 		rc.http2, rc.forceHTTPS, rc.healthcheck, rc.disableAccessLog = c.http2, c.forceHTTPS, c.healthcheck, c.disableAccessLog
 		rc.connectTimeout, rc.readTimeout, rc.writeTimeout, rc.idleTimeout, rc.maxBodySize = c.connectTimeout, c.readTimeout, c.writeTimeout, c.idleTimeout, c.body
+		rc.passiveHealth = c.passiveHealth
 	}
 	for _, host := range sortedKeys(byHost) {
 		ms := byHost[host]

@@ -432,6 +432,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		r.reportRedirectCode(ctx, ing, a)
 		r.reportUpstreamTLS(ctx, ing, a)
 		r.reportRouteSwitches(ctx, ing, a)
+		r.reportPassiveHealth(ctx, ing, a)
 		r.reportHSTS(ing, a)
 		r.resolveUpstreamCA(ctx, m, ing, &a)
 		// spec.tls → project each Secret. Empty Hosts ⇒ the cert
@@ -901,6 +902,17 @@ func (r *IngressReconciler) reportRouteSwitches(ctx context.Context, obj client.
 			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
 		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
 			"annotation %s is not true or false; the route keeps the default", refused)
+	}
+}
+
+// reportPassiveHealth says which passive-health annotations of obj cannot be
+// read. The route keeps the default for each.
+func (r *IngressReconciler) reportPassiveHealth(ctx context.Context, obj client.Object, a annSettings) {
+	for _, refused := range a.passiveHealthRefused {
+		ctrl.LoggerFrom(ctx).Info("passive health annotation ignored",
+			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
+			"annotation %s is not an integer in range; the route keeps the default", refused)
 	}
 }
 

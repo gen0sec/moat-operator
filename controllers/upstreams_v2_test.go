@@ -76,9 +76,13 @@ type v2Route struct {
 		Status   int    `json:"status"`
 		Location string `json:"location"`
 	} `json:"redirect"`
-	UpstreamTLS *v2TLSOf   `json:"upstream_tls"`
-	Timeouts    v2Timeouts `json:"timeouts"`
-	Headers     struct {
+	UpstreamTLS   *v2TLSOf   `json:"upstream_tls"`
+	Timeouts      v2Timeouts `json:"timeouts"`
+	PassiveHealth *struct {
+		MaxConnectFailures *uint32 `json:"max_connect_failures"`
+		EjectionSeconds    *uint64 `json:"ejection_secs"`
+	} `json:"passive_health"`
+	Headers struct {
 		Request  []string `json:"request"`
 		Response []string `json:"response"`
 	} `json:"headers"`

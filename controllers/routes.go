@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"regexp/syntax"
@@ -37,6 +38,8 @@ import (
 //   read-timeout         uint(sec)   -> read_timeout
 //   write-timeout        uint(sec)   -> write_timeout
 //   idle-timeout         uint(sec)   -> idle_timeout
+//   passive-health-max-connect-failures int (>=0) -> passive_health.max_connect_failures
+//   passive-health-ejection-seconds     int (1..86400) -> passive_health.ejection_secs
 //   healthcheck          bool        -> healthcheck
 //   disable-access-log   bool        -> disable_access_log
 //   request-headers      csv         -> request_headers[]
@@ -91,6 +94,9 @@ type routeCfg struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
+	// passiveHealth is the route's own `passive_health`; a nil knob is left to
+	// the level above.
+	passiveHealth passiveHealth
 	// forwardedFor and circuitBreaker are the route's switches. Synapse's
 	// default is on; only false is written.
 	forwardedFor   *bool
@@ -129,6 +135,11 @@ type annSettings struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
+	// passiveHealth is what the passive-health annotations say.
+	// passiveHealthRefused lists each value that cannot be read, as
+	// `key: "value"`.
+	passiveHealth        passiveHealth
+	passiveHealthRefused []string
 	// forwardedFor and circuitBreaker are what forwarded-for and
 	// circuit-breaker say. routeSwitchRefused lists each value that is
 	// neither true nor false, as `key: "value"`.
@@ -557,6 +568,7 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		passiveHealth:    a.passiveHealth,
 		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
 		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
@@ -903,6 +915,7 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		passiveHealth:    a.passiveHealth,
 		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
 		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
@@ -1233,6 +1246,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("idle-timeout"); ok {
 		s.idleTimeout = parseUint(v)
 	}
+	s.passiveHealth, s.passiveHealthRefused = parsePassiveHealth(ann)
 	// proxy-body-size: per-route 413 cap (synapse enforces in synapse-proxy).
 	// synapse-compat key first, then the nginx-compat key as a fallback so
 	// existing ingress-nginx annotations migrate cleanly.
@@ -1537,6 +1551,7 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 			fmt.Fprintf(b, "          idle: %d\n", *rc.idleTimeout)
 		}
 	}
+	writePassiveHealth(b, "        ", rc.passiveHealth)
 	if len(rc.reqHeaders) > 0 || len(rc.respHeaders) > 0 {
 		b.WriteString("        headers:\n")
 		if len(rc.reqHeaders) > 0 {
@@ -1635,6 +1650,31 @@ func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bo
 		}
 	}
 	return forwardedFor, circuitBreaker, refused
+}
+
+// parsePassiveHealth reads the passive-health annotations. A value that is not
+// an integer in range is left out and named in refused, as `key: "value"`.
+func parsePassiveHealth(ann map[string]string) (p passiveHealth, refused []string) {
+	for _, k := range []struct {
+		key      string
+		min, max int64
+		dst      **int32
+	}{
+		{"passive-health-max-connect-failures", 0, math.MaxInt32, &p.maxConnectFailures},
+		{"passive-health-ejection-seconds", 1, 86400, &p.ejectionSeconds},
+	} {
+		v, ok := ann[annPrefix+k.key]
+		if !ok {
+			continue
+		}
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= k.min && n <= k.max {
+			n32 := int32(n)
+			*k.dst = &n32
+		} else {
+			refused = append(refused, fmt.Sprintf("%s%s: %q", annPrefix, k.key, v))
+		}
+	}
+	return p, refused
 }
 
 // passiveHealth is a `passive_health` block of the routes file. A nil knob is
