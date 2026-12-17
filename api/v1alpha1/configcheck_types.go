@@ -82,7 +82,8 @@ type RoutesCheckStatus struct {
 	// +optional
 	Result ConfigCheckResult `json:"result,omitempty"`
 
-	// Reason says why routes without a verdict are held.
+	// Reason says why routes without a verdict are held. On a refusal it is
+	// RoutesInUseRefused when the routes refused are the ones in use.
 	//
 	// +optional
 	Reason string `json:"reason,omitempty"`

@@ -70,6 +70,9 @@ const (
 	ReasonCheckConfigNotRun   = "CheckConfigNotRun"
 	ReasonCheckImageNotPulled = "CheckImageNotPulled"
 	ReasonRoutesChecked       = "RoutesChecked"
+	// ReasonRoutesInUseRefused marks a refusal in status.routesCheck as one of
+	// the routes that are live, not of a candidate that was held.
+	ReasonRoutesInUseRefused = "RoutesInUseRefused"
 )
 
 // proxyFieldOwner is the field manager the proxy's objects are applied as.

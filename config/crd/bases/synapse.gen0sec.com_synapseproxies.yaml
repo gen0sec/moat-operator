@@ -2578,7 +2578,9 @@ spec:
                       are held.
                     type: string
                   reason:
-                    description: Reason says why routes without a verdict are held.
+                    description: |-
+                      Reason says why routes without a verdict are held. On a refusal it is
+                      RoutesInUseRefused when the routes refused are the ones in use.
                     type: string
                   result:
                     description: |-

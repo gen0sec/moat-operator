@@ -211,6 +211,12 @@ func (g *routesGate) cannotCheck(hash, why string) (bool, error) {
 	return g.unchecked(why)
 }
 
+// refusesLiveRoutes says the verdict is a refusal of the routes in use, as
+// opposed to one of a candidate that was held.
+func refusesLiveRoutes(rc *synapsev1alpha1.RoutesCheckStatus) bool {
+	return rc.Result == synapsev1alpha1.ConfigCheckFailed && rc.Reason == ReasonRoutesInUseRefused
+}
+
 // Check says whether the candidate is held back.
 func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error) {
 	p := g.proxy
@@ -263,9 +269,11 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 			g.Record, g.Status = true, rc.DeepCopy()
 			return false, nil
 		}
-		// Only a pass is about routes that run. A refusal is about a
-		// candidate that was held, and goes when the routes are back.
-		if !verdict || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+		// A pass, and a refusal of the routes in use, are about routes that
+		// run: they stay until a check of the current inputs returns. Any
+		// other refusal is about a candidate that was held, and goes when
+		// the routes are back.
+		if !verdict || (rc.Result != synapsev1alpha1.ConfigCheckPassed && !refusesLiveRoutes(rc)) {
 			g.Record = true
 			return false, nil
 		}
@@ -340,6 +348,7 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		case synapsev1alpha1.ConfigCheckFailed:
 			g.Status.Message = d.Message
 			if same {
+				g.Status.Reason = ReasonRoutesInUseRefused
 				g.warn(ReasonCheckConfigFailed, "the routes in use were refused against the current certificates and configuration: %s", d.Message)
 			} else {
 				g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
