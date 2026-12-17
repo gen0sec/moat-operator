@@ -328,6 +328,54 @@ func TestRenderProxyConfig_TypedFields(t *testing.T) {
 		wantAbsent(t, tree, "proxy.protocol.timeout_ms")
 	})
 
+	t.Run("trustedSources unset renders no trusted_sources", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true}
+		})})
+		wantAbsent(t, tree, "proxy.protocol.trusted_sources")
+	})
+
+	t.Run("trustedSources is rendered", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TrustedSources: []string{"10.0.0.0/8", "192.0.2.7", "fd00::/8"}}
+		})})
+		got, _ := at(tree, "proxy.protocol.trusted_sources")
+		if fmt.Sprint(got) != "[10.0.0.0/8 192.0.2.7 fd00::/8]" {
+			t.Errorf("proxy.protocol.trusted_sources = %v", got)
+		}
+	})
+
+	t.Run("a bad trustedSources entry is refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true,
+				TrustedSources: []string{"10.0.0.0/8", "10.0.0.0/33", "lb.example.test", "fe80::1%eth0"}}
+		})})
+		for _, path := range []string{"spec.proxyProtocol.trustedSources[1]", "spec.proxyProtocol.trustedSources[2]", "spec.proxyProtocol.trustedSources[3]"} {
+			if !errorAt(errs, field.ErrorTypeInvalid, path) {
+				t.Errorf("no Invalid error at %s; got %v", path, errs)
+			}
+		}
+		if len(errs) != 3 {
+			t.Errorf("%d errors, want 3: %v", len(errs), errs)
+		}
+	})
+
+	t.Run("trustedSources without enabled is refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: false, TrustedSources: []string{"10.0.0.0/8"}}
+		})})
+		if !errorAt(errs, field.ErrorTypeForbidden, "spec.proxyProtocol.trustedSources") {
+			t.Errorf("got %v, want a Forbidden error at spec.proxyProtocol.trustedSources", errs)
+		}
+	})
+
+	t.Run("the raw trusted_sources key is refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(rawConfig(`{"proxy":{"protocol":{"trusted_sources":["10.0.0.0/8"]}}}`))})
+		if !errorAt(errs, field.ErrorTypeForbidden, "spec.config.proxy.protocol") {
+			t.Errorf("got %v, want a Forbidden error at spec.config.proxy.protocol", errs)
+		}
+	})
+
 	t.Run("no proxyProtocol renders no proxy.protocol", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig()})
 		wantAbsent(t, tree, "proxy.protocol")

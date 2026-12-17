@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -687,5 +688,54 @@ func TestProxy_Gone(t *testing.T) {
 	gone := &synapsev1alpha1.SynapseProxy{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "never-existed"}}
 	if _, err := e.proxies.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gone)}); err != nil {
 		t.Errorf("reconciling a proxy that does not exist: %v", err)
+	}
+}
+
+func TestProxy_ProxyProtocolWithoutSourcesWarnsOnce(t *testing.T) {
+	e := newProxyEnv(t)
+	events := record.NewFakeRecorder(32)
+	e.proxies.Recorder = events
+	untrusted := func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true}
+	}
+	count := func() int {
+		n := 0
+		for len(events.Events) > 0 {
+			if strings.Contains(<-events.Events, "ProxyProtocolUntrusted") {
+				n++
+			}
+		}
+		return n
+	}
+
+	p := e.running(untrusted)
+	wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+	if n := count(); n != 1 {
+		t.Fatalf("%d ProxyProtocolUntrusted events, want 1", n)
+	}
+	e.reconcile(p)
+	e.reconcile(p)
+	if n := count(); n != 0 {
+		t.Errorf("%d ProxyProtocolUntrusted events from reconciles with nothing new, want 0", n)
+	}
+
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.ProxyProtocol.TrustedSources = []string{"10.0.0.0/8"}
+	})
+	e.reconcile(p)
+	if n := count(); n != 0 {
+		t.Errorf("%d ProxyProtocolUntrusted events once sources are set, want 0", n)
+	}
+}
+
+func TestProxy_NoWarningWithoutProxyProtocol(t *testing.T) {
+	e := newProxyEnv(t)
+	events := record.NewFakeRecorder(32)
+	e.proxies.Recorder = events
+	e.running()
+	for len(events.Events) > 0 {
+		if ev := <-events.Events; strings.Contains(ev, "ProxyProtocolUntrusted") {
+			t.Errorf("unexpected event %q", ev)
+		}
 	}
 }

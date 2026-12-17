@@ -145,6 +145,18 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		}
 	}
 
+	if pp := spec.ProxyProtocol; pp != nil && len(pp.TrustedSources) > 0 {
+		at := specPath.Child("proxyProtocol", "trustedSources")
+		if !pp.Enabled {
+			errs = append(errs, field.Forbidden(at, "needs spec.proxyProtocol.enabled: true"))
+		}
+		for i, entry := range pp.TrustedSources {
+			if !isAddressOrPrefix(entry) {
+				errs = append(errs, field.Invalid(at.Index(i), entry, "must be an IP address or a CIDR"))
+			}
+		}
+	}
+
 	apiKey := ""
 	if spec.Platform != nil && spec.Platform.APIKeySecretRef != nil {
 		// A Secret made from a file ends in a newline, which is not part of
@@ -224,6 +236,9 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		setConfig(cfg, "proxy.protocol.enabled", pp.Enabled)
 		if pp.Enabled && pp.TimeoutMs != nil {
 			setConfig(cfg, "proxy.protocol.timeout_ms", int64(*pp.TimeoutMs))
+		}
+		if len(pp.TrustedSources) > 0 {
+			setConfig(cfg, "proxy.protocol.trusted_sources", slices.Clone(pp.TrustedSources))
 		}
 	}
 	if threads, ok := serverThreads(spec); ok {

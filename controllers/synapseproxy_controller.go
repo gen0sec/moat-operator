@@ -211,6 +211,12 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionTrue, Reason: ReasonRendered,
 		Message: "spec renders to a Synapse configuration"}
 	o.configHash = cfg.Hash
+	// Once per change of the rendered config, so a steady state is quiet.
+	if pp := proxy.Spec.ProxyProtocol; pp != nil && pp.Enabled && len(pp.TrustedSources) == 0 &&
+		proxy.Status.ConfigHash != cfg.Hash && r.Recorder != nil {
+		r.Recorder.Event(proxy, corev1.EventTypeWarning, "ProxyProtocolUntrusted",
+			"spec.proxyProtocol.enabled is true and trustedSources is empty: Synapse 0.8.11 and newer ignores the PROXY protocol header from every peer, so the proxy sees the load balancer's address. Set spec.proxyProtocol.trustedSources.")
+	}
 
 	// Before the routes are looked at: the routes file names the key's path,
 	// and the pods mount the key from their first start.
