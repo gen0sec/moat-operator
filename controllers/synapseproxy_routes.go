@@ -198,7 +198,11 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.recordRoutesCheck(ctx, &proxy, gate); err != nil {
+	if err := r.recordRoutesCheck(ctx, &proxy, gate); apierrors.IsConflict(err) {
+		// The proxy was read from before a newer verdict. The next
+		// reconcile reads the fresh one.
+		return ctrl.Result{Requeue: true}, nil
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 	if r.GatewayAPI {
@@ -230,7 +234,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // recordRoutesCheck writes the verdict on the routes to status.routesCheck,
 // the only part of the status this controller writes. The proxy controller
 // turns it into a condition. A verdict stays while the routes it is about
-// are held, and goes when they are not.
+// are held, and goes when they are not. The patch carries the resourceVersion
+// proxy was read at, so a stale read cannot overwrite a newer verdict: it
+// fails with a Conflict.
 func (r *SynapseRouteReconciler) recordRoutesCheck(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, gate *routesGate) error {
 	want := proxy.Status.RoutesCheck
 	switch {
@@ -244,7 +250,7 @@ func (r *SynapseRouteReconciler) recordRoutesCheck(ctx context.Context, proxy *s
 	}
 	before := proxy.DeepCopy()
 	proxy.Status.RoutesCheck = want
-	return r.Status().Patch(ctx, proxy, client.MergeFrom(before))
+	return r.Status().Patch(ctx, proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
 // sweepGateways is sweepGatewayStatuses where the Gateway API is served.

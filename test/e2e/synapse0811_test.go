@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -34,6 +35,7 @@ const (
 	proxyClient  = "203.0.113.9"
 
 	conditionRoutesValid = "RoutesValid"
+	reasonRoutesChecked  = "RoutesChecked"
 )
 
 // startRoutedProxy makes the namespaces, one back-end, the class and a proxy
@@ -114,6 +116,20 @@ func (c *cluster) routesCheckPassed() string {
 	return "no routes check Job has succeeded"
 }
 
+// routesVerdictPassed reports "" when status.routesCheck says Passed and
+// RoutesValid is True.
+func (c *cluster) routesVerdictPassed() string {
+	p, err := c.getProxy()
+	if err != nil {
+		return err.Error()
+	}
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+		return fmt.Sprintf("status.routesCheck is %+v, want result Passed", rc)
+	}
+	reason, _ := c.hasCondition(conditionRoutesValid, metav1.ConditionTrue, reasonRoutesChecked)
+	return reason
+}
+
 func TestSynapse0811RoutesCheckCertificates(t *testing.T) {
 	c := newCluster(t)
 	step := func(name string, run func(t *testing.T)) {
@@ -138,6 +154,13 @@ func TestSynapse0811RoutesCheckCertificates(t *testing.T) {
 		c.create(t, ing)
 		eventually(t, afterASync, "a routes check Job succeeds", c.routesCheckPassed)
 		eventually(t, afterASync, "the TLS host is served", func() string { return c.routed("https", tlsHost, "shop") })
+		eventually(t, afterASync, "the verdict is Passed and the routes are valid", c.routesVerdictPassed)
+		// A reconcile that read the proxy before the verdict was written
+		// used to clear it a moment later.
+		time.Sleep(30 * time.Second)
+		if reason := c.routesVerdictPassed(); reason != "" {
+			t.Errorf("the verdict did not hold after 30s: %s", reason)
+		}
 
 		if c.warnedFor(reasonCheckFailed) == "" {
 			t.Errorf("the check refused routes that name only certificates the proxy has")
