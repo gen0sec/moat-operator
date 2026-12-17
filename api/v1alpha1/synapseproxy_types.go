@@ -445,13 +445,13 @@ type PassiveHealthSpec struct {
 	// +optional
 	MaxConnectFailures *int32 `json:"maxConnectFailures,omitempty"`
 
-	// EjectionSecs is how long a passed-over server is skipped, in seconds.
+	// EjectionSeconds is how long a passed-over server is skipped, in seconds.
 	// Synapse refuses more than a day.
 	//
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
 	// +optional
-	EjectionSecs *int32 `json:"ejectionSecs,omitempty"`
+	EjectionSeconds *int32 `json:"ejectionSeconds,omitempty"`
 }
 
 // HSTSSpec is the proxy-wide Strict-Transport-Security policy.

@@ -434,8 +434,8 @@ func (in *PassiveHealthSpec) DeepCopyInto(out *PassiveHealthSpec) {
 		*out = new(int32)
 		**out = **in
 	}
-	if in.EjectionSecs != nil {
-		in, out := &in.EjectionSecs, &out.EjectionSecs
+	if in.EjectionSeconds != nil {
+		in, out := &in.EjectionSeconds, &out.EjectionSeconds
 		*out = new(int32)
 		**out = **in
 	}

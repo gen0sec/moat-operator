@@ -1643,10 +1643,10 @@ func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bo
 // writePassiveHealth at the indent of the level.
 type passiveHealth struct {
 	maxConnectFailures *int32
-	ejectionSecs       *int32
+	ejectionSeconds    *int32
 }
 
-func (p passiveHealth) empty() bool { return p.maxConnectFailures == nil && p.ejectionSecs == nil }
+func (p passiveHealth) empty() bool { return p.maxConnectFailures == nil && p.ejectionSeconds == nil }
 
 // writePassiveHealth writes p under indent, and nothing for an empty p.
 func writePassiveHealth(b *strings.Builder, indent string, p passiveHealth) {
@@ -1657,7 +1657,7 @@ func writePassiveHealth(b *strings.Builder, indent string, p passiveHealth) {
 	if p.maxConnectFailures != nil {
 		fmt.Fprintf(b, "%s  max_connect_failures: %d\n", indent, *p.maxConnectFailures)
 	}
-	if p.ejectionSecs != nil {
-		fmt.Fprintf(b, "%s  ejection_secs: %d\n", indent, *p.ejectionSecs)
+	if p.ejectionSeconds != nil {
+		fmt.Fprintf(b, "%s  ejection_secs: %d\n", indent, *p.ejectionSeconds)
 	}
 }

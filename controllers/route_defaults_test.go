@@ -238,9 +238,9 @@ func TestRouteDefaults_PassiveHealth(t *testing.T) {
 		{"unset", nil, nil, nil},
 		{"routeDefaults without it", &synapsev1alpha1.RouteDefaultsSpec{ForwardedFor: ptr(false)}, nil, nil},
 		{"empty passiveHealth", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{}}, nil, nil},
-		{"both", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(5)), EjectionSecs: ptr(int32(60))}}, ptr(uint32(5)), ptr(uint64(60))},
+		{"both", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(5)), EjectionSeconds: ptr(int32(60))}}, ptr(uint32(5)), ptr(uint64(60))},
 		{"failures only", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(7))}}, ptr(uint32(7)), nil},
-		{"seconds only", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{EjectionSecs: ptr(int32(86400))}}, nil, ptr(uint64(86400))},
+		{"seconds only", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{EjectionSeconds: ptr(int32(86400))}}, nil, ptr(uint64(86400))},
 		{"zero failures turns it off", &synapsev1alpha1.RouteDefaultsSpec{PassiveHealth: &synapsev1alpha1.PassiveHealthSpec{MaxConnectFailures: ptr(int32(0))}}, ptr(uint32(0)), nil},
 	}
 	for _, c := range cases {
@@ -259,8 +259,8 @@ func TestRouteDefaults_PassiveHealth(t *testing.T) {
 			if (ph.MaxConnectFailures == nil) != (c.failures == nil) || (c.failures != nil && *ph.MaxConnectFailures != *c.failures) {
 				t.Errorf("max_connect_failures is %v, want %v", ph.MaxConnectFailures, c.failures)
 			}
-			if (ph.EjectionSecs == nil) != (c.secs == nil) || (c.secs != nil && *ph.EjectionSecs != *c.secs) {
-				t.Errorf("ejection_secs is %v, want %v", ph.EjectionSecs, c.secs)
+			if (ph.EjectionSeconds == nil) != (c.secs == nil) || (c.secs != nil && *ph.EjectionSeconds != *c.secs) {
+				t.Errorf("ejection_secs is %v, want %v", ph.EjectionSeconds, c.secs)
 			}
 			if n := strings.Count(rendered, "passive_health:"); n != 1 {
 				t.Errorf("passive_health written %d times, want once:\n%s", n, rendered)

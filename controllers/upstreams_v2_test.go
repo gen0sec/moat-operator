@@ -32,7 +32,7 @@ type v2File struct {
 	UpstreamTLS   *v2TLSOf `json:"upstream_tls"`
 	PassiveHealth *struct {
 		MaxConnectFailures *uint32 `json:"max_connect_failures"`
-		EjectionSecs       *uint64 `json:"ejection_secs"`
+		EjectionSeconds    *uint64 `json:"ejection_secs"`
 	} `json:"passive_health"`
 	Internal []struct {
 		Path     string `json:"path"`
