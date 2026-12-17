@@ -164,8 +164,9 @@ func parseAcceptedResponsePages(cm *corev1.ConfigMap) (*responsePageSet, error) 
 // loadResponsePage reads the files of one page from data, the keys of the
 // ConfigMap cm, into set.Files. Each file is checked against the size and
 // UTF-8 limits, and total counts the bytes of the set so far. where names the
-// page in messages, and scope is the middle of its file names.
-func loadResponsePage(data map[string][]byte, cm string, set *responsePageSet, total *int, where, scope, name string, spec *synapsev1alpha1.ResponsePage) (def responsePageDef, reason, message string) {
+// page in messages, totalWhere names the set in the message about the total
+// limit, and scope is the middle of its file names.
+func loadResponsePage(data map[string][]byte, cm string, set *responsePageSet, total *int, where, totalWhere, scope, name string, spec *synapsev1alpha1.ResponsePage) (def responsePageDef, reason, message string) {
 	def = responsePageDef{Name: name, CSP: spec.CSP, DisableCSP: spec.DisableCSP}
 	for _, f := range []struct {
 		key, ext string
@@ -187,7 +188,7 @@ func loadResponsePage(data map[string][]byte, cm string, set *responsePageSet, t
 		}
 		*total += len(content)
 		if *total > responsePageTotalLimit {
-			return def, ReasonResponsePagesTooLarge, fmt.Sprintf("spec.responsePages: the files are over %d KiB together", responsePageTotalLimit>>10)
+			return def, ReasonResponsePagesTooLarge, fmt.Sprintf("%s: the files are over %d KiB together", totalWhere, responsePageTotalLimit>>10)
 		}
 		file := fmt.Sprintf("%s%s.%s.%s", pageKeyPrefix, scope, name, f.ext)
 		set.Files[file] = content
@@ -216,7 +217,7 @@ func resolveResponsePages(ctx context.Context, configMaps client.Reader, proxy *
 	set = &responsePageSet{Files: map[string][]byte{}}
 	total := 0
 	load := func(where, scope, name string, spec *synapsev1alpha1.ResponsePage) (responsePageDef, string, string) {
-		return loadResponsePage(data, cm, set, &total, where, scope, name, spec)
+		return loadResponsePage(data, cm, set, &total, where, "spec.responsePages", scope, name, spec)
 	}
 	for _, pg := range responsePagesOf(rp.Block, rp.Deny, rp.Challenge, rp.ChallengeFailed, rp.RateLimited, rp.Error, rp.RequestError) {
 		def, reason, message := load("spec.responsePages."+pg.name, "global", pg.name, pg.spec)
