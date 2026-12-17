@@ -6,7 +6,10 @@
 // images have no shell. PORT, 8080 unless set, is the port it listens on.
 // With TLS_DIR set it serves TLS, with the tls.crt and tls.key of that
 // directory. X-Backend-Pod names the pod that answered, which is how the test
-// sees which of several replicas a sticky session landed on.
+// sees which of several replicas a sticky session landed on. X-Seen-Forwarded-For
+// holds every X-Forwarded-For value, in order, and X-Seen-Remote the address
+// the connection came from: the client address the proxy resolved is the last
+// of the first, which is how the test reads it.
 package main
 
 import (
@@ -31,6 +34,8 @@ func main() {
 		// Every value, in the order they came: a header that was added to
 		// has the client's own first.
 		w.Header().Set("X-Seen-Added", strings.Join(r.Header.Values("X-Added"), "|"))
+		w.Header().Set("X-Seen-Forwarded-For", strings.Join(r.Header.Values("X-Forwarded-For"), "|"))
+		w.Header().Set("X-Seen-Remote", r.RemoteAddr)
 		// The names alone, in lower case: enough to tell what the proxy
 		// put in on the way.
 		names := make([]string, 0, len(r.Header))
