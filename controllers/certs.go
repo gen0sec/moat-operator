@@ -461,6 +461,7 @@ func (r *IngressReconciler) projectCertsToSecret(ctx context.Context, m *renderM
 		Namespace: r.CertsOutSecret.Namespace,
 	}}
 	var changed bool
+	var stored []string
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, out, func() error {
 		if err := r.claimOutput(out); err != nil {
 			return err
@@ -482,6 +483,11 @@ func (r *IngressReconciler) projectCertsToSecret(ctx context.Context, m *renderM
 		}
 		full[defaultCertStem+".crt"] = crt
 		full[defaultCertStem+".key"] = key
+		stored = stored[:0]
+		for k := range full {
+			stored = append(stored, k)
+		}
+		sort.Strings(stored)
 		if !bytesMapEqual(out.Data, full) {
 			out.Data = full
 			changed = true
@@ -494,6 +500,7 @@ func (r *IngressReconciler) projectCertsToSecret(ctx context.Context, m *renderM
 	if op == controllerutil.OperationResultCreated {
 		changed = true
 	}
+	m.certNames = stored
 	n := len(data) / 2
 	if changed {
 		logger.Info("projected TLS certs to secret",

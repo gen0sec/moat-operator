@@ -220,6 +220,9 @@ type renderModel struct {
 	// certProjections is the set of Secrets to write into the
 	// certificates dir (keyed by stem, first-writer-wins).
 	certProjections map[string]certProjection
+	// certNames are the sorted keys projectCertsToSecret stored in the
+	// certificates Secret, once it has run.
+	certNames []string
 	// passthroughHosts maps SNI → upstream "addr:port". FIRST-WRITER-WINS
 	// against both terminate hosts in `hosts` and other passthrough entries.
 	passthroughHosts map[string]string

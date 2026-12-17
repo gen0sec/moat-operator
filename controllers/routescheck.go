@@ -28,6 +28,27 @@ type routesCandidate struct {
 	Files map[string]string
 	// Sticky says a route turns sticky sessions on.
 	Sticky bool
+	// CertNames are the sorted file names of the proxy's certificates
+	// Secret. The check pod gets them as empty files; the routes ConfigMap
+	// never holds them.
+	CertNames []string
+}
+
+// certStubPrefix starts the companion keys that stand for certificate files.
+// The key carries the position, not the name, so a long name cannot make an
+// invalid key; the name is the file name the key is mounted as.
+const certStubPrefix = "certstub."
+
+func certStubKey(i int) string { return fmt.Sprintf("%s%04d", certStubPrefix, i) }
+
+// checkData is what the check's companion holds: the candidate and an empty
+// stub for each certificate file.
+func (c routesCandidate) checkData() map[string]string {
+	d := c.data()
+	for i := range c.CertNames {
+		d[certStubKey(i)] = ""
+	}
+	return d
 }
 
 func (c routesCandidate) data() map[string]string {
@@ -47,6 +68,12 @@ func (c routesCandidate) hash() string {
 	h := sha256.New()
 	for _, n := range names {
 		fmt.Fprintf(h, "%d:%s\n%d:%s\n", len(n), n, len(d[n]), d[n])
+	}
+	if len(c.CertNames) > 0 {
+		fmt.Fprintf(h, "certs\n")
+		for _, n := range c.CertNames {
+			fmt.Fprintf(h, "%d:%s\n", len(n), n)
+		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -81,9 +108,16 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 	// the proxy's configuration is a new key.
 	in.ConfigHash = c.hash() + ":" + secretName
 	in.RetryNotRun = true
-	data := c.data()
+	data := c.checkData()
 	in.Companion = func(m metav1.ObjectMeta) client.Object {
 		return &corev1.ConfigMap{ObjectMeta: m, Data: maps.Clone(data)}
+	}
+	if len(c.CertNames) > 0 {
+		items := make([]corev1.KeyToPath, len(c.CertNames))
+		for i, n := range c.CertNames {
+			items[i] = corev1.KeyToPath{Key: certStubKey(i), Path: n}
+		}
+		in.CompanionViews = append(in.CompanionViews, companionView{Volume: "cert-names", MountPath: proxyCertsDir, Items: items})
 	}
 	if c.Sticky {
 		in.Volumes = append(in.Volumes, corev1.Volume{Name: "sticky-key", VolumeSource: corev1.VolumeSource{
@@ -92,6 +126,16 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 		in.Mounts = append(in.Mounts, corev1.VolumeMount{Name: "sticky-key", MountPath: proxyStickyDir, ReadOnly: true})
 	}
 	return in
+}
+
+// certNames are the sorted file names of a certificates Secret.
+func certNames(s *corev1.Secret) []string {
+	names := make([]string, 0, len(s.Data))
+	for n := range s.Data {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // routesGate holds a routes file back until Synapse accepts it. It is one
@@ -190,16 +234,41 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		return g.unchecked("there are no routes yet and the proxy has no configuration yet")
 	}
 	secretName := configSecretName(&deploy)
-
-	if !noRoutes && sameRoutes(live.Data, c.data()) {
-		g.Unchanged = true
-		// A verdict stays while it is about the routes now live.
-		g.Record = true
-		if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" && !noDeploy &&
-			rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
-			g.Status = rc.DeepCopy()
+	// Only the names of the certificates go to the check, never their data.
+	// The render has just written the Secret, and a cached read may not have
+	// seen that yet, so its names are the ones to use. Without them (the
+	// certificates are not projected into a Secret) the Secret is read.
+	certsMissing := false
+	if len(c.CertNames) == 0 {
+		var certs corev1.Secret
+		switch err := g.client.Get(ctx, proxyCertsName(p), &certs); {
+		case apierrors.IsNotFound(err):
+			certsMissing = true
+		case err != nil:
+			return false, err
 		}
-		return false, nil
+		c.CertNames = certNames(&certs)
+	}
+
+	// Routes that are already live are never held. A verdict about them
+	// stays whatever the check against the current inputs says, until a
+	// check of those inputs has returned.
+	same := !noRoutes && sameRoutes(live.Data, c.data())
+	rc := p.Status.RoutesCheck
+	if same {
+		g.Unchanged = true
+		verdict := rc != nil && rc.Result != "" && !noDeploy
+		if verdict && rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
+			// A verdict stays while it is about the routes now live.
+			g.Record, g.Status = true, rc.DeepCopy()
+			return false, nil
+		}
+		// Only a pass is about routes that run. A refusal is about a
+		// candidate that was held, and goes when the routes are back.
+		if !verdict || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+			g.Record = true
+			return false, nil
+		}
 	}
 	if noDeploy {
 		return g.cannotCheck(routesCheckInput(p, "", "", g.policy, c).Key(), "the proxy has no Deployment to check the routes against")
@@ -207,6 +276,12 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 
 	// What the check mounts must be there. Under IfPossible the routes go
 	// out without a check; under Required they wait for it.
+	if certsMissing {
+		if same {
+			return false, nil
+		}
+		return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the certificates Secret does not exist yet")
+	}
 	mounted := []string{secretName}
 	if c.Sticky {
 		mounted = append(mounted, proxyStickyKeyName(p))
@@ -216,6 +291,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		var s corev1.Secret
 		err := g.client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: name}, &s)
 		if name == "" || apierrors.IsNotFound(err) {
+			if same {
+				return false, nil
+			}
 			return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the Secret the check mounts does not exist yet")
 		}
 		if err != nil {
@@ -254,19 +332,30 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	if d.Record && d.Status != nil {
+	// A check of routes that are live only replaces the verdict on a result.
+	if d.Record && d.Status != nil && !(same && d.Status.Result == synapsev1alpha1.ConfigCheckNotRun) {
 		g.Record = true
 		g.Status = &synapsev1alpha1.RoutesCheckStatus{Hash: d.Status.Hash, Result: d.Status.Result}
 		switch d.Status.Result {
 		case synapsev1alpha1.ConfigCheckFailed:
 			g.Status.Message = d.Message
-			g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
+			if same {
+				g.warn(ReasonCheckConfigFailed, "the routes in use were refused against the current certificates and configuration: %s", d.Message)
+			} else {
+				g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
+			}
 		case synapsev1alpha1.ConfigCheckNotRun:
 			g.Status.Message = d.Event
 		}
 	}
 	if d.Event != "" {
 		g.warn(ReasonCheckConfigNotRun, "%s", d.Event)
+	}
+	if same {
+		// Nothing is held: the routes are in use. A pending check is looked
+		// at again.
+		g.Requeue = d.Requeue
+		return false, nil
 	}
 	if d.Held {
 		if !d.Record && !d.Invalid && d.Reason != "" {

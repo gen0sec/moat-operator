@@ -316,6 +316,9 @@ type renderState struct {
 	// certsDone says the certificates were projected, which also tells of
 	// the ones that failed, so it is done in the first pass only.
 	certsDone bool
+	// certNames are the file names the projection left in the certificates
+	// Secret, for the routes check.
+	certNames []string
 }
 
 // renderPass is one render. It skips the CA files in ps.blocked, and adds the
@@ -647,6 +650,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 			return false, matched, len(m.hosts), cerr
 		}
 		ps.certsDone = true
+		ps.certNames = m.certNames
 	}
 
 	hosts, routes := 0, 0
@@ -692,7 +696,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 			files := map[string]string{}
 			maps.Copy(files, m.caFiles)
 			maps.Copy(files, m.pages.fileData())
-			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky})
+			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky, CertNames: slices.Clone(ps.certNames)})
 			if gateErr != nil {
 				return false, matched, hosts, gateErr
 			}

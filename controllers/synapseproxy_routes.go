@@ -221,7 +221,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
-	if gate != nil && gate.Held && gate.Requeue > 0 {
+	if gate != nil && gate.Requeue > 0 {
 		return ctrl.Result{RequeueAfter: gate.Requeue}, nil
 	}
 	return ctrl.Result{}, nil
