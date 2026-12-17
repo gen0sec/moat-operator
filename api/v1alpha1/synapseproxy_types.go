@@ -331,6 +331,9 @@ type ProxyProtocolSpec struct {
 	// enabled. The list is not taken from trustedProxies: that one names the
 	// layer 7 hops that forward a client address, this one the layer 4 peers
 	// that send the header.
+	// An entry with prefix length 0 (0.0.0.0/0 or ::/0) is accepted but trusts
+	// every peer, so any client can forge its address: the proxy reports it in
+	// the ProxyProtocolTrusted condition and a ProxyProtocolTrustsAll event.
 	//
 	// +optional
 	// +listType=set

@@ -691,6 +691,17 @@ func TestProxy_Gone(t *testing.T) {
 	}
 }
 
+// events drains the recorder and counts those that name reason.
+func drainEvents(events *record.FakeRecorder, reason string) int {
+	n := 0
+	for len(events.Events) > 0 {
+		if strings.Contains(<-events.Events, reason) {
+			n++
+		}
+	}
+	return n
+}
+
 func TestProxy_ProxyProtocolWithoutSourcesWarnsOnce(t *testing.T) {
 	e := newProxyEnv(t)
 	events := record.NewFakeRecorder(32)
@@ -698,33 +709,83 @@ func TestProxy_ProxyProtocolWithoutSourcesWarnsOnce(t *testing.T) {
 	untrusted := func(s *synapsev1alpha1.SynapseProxySpec) {
 		s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true}
 	}
-	count := func() int {
-		n := 0
-		for len(events.Events) > 0 {
-			if strings.Contains(<-events.Events, "ProxyProtocolUntrusted") {
-				n++
-			}
-		}
-		return n
-	}
 
 	p := e.running(untrusted)
 	wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
-	if n := count(); n != 1 {
+	wantCondition(t, p, ConditionProxyProtocolTrusted, metav1.ConditionFalse, ReasonNoTrustedSources)
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 1 {
 		t.Fatalf("%d ProxyProtocolUntrusted events, want 1", n)
 	}
 	e.reconcile(p)
 	e.reconcile(p)
-	if n := count(); n != 0 {
-		t.Errorf("%d ProxyProtocolUntrusted events from reconciles with nothing new, want 0", n)
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 0 {
+		t.Errorf("%d events from reconciles with nothing new, want 0", n)
 	}
 
-	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
-		s.ProxyProtocol.TrustedSources = []string{"10.0.0.0/8"}
-	})
+	// An unrelated change moves the config hash and must not warn again.
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.TrustedProxies = []string{"10.0.0.0/8"} })
 	e.reconcile(p)
-	if n := count(); n != 0 {
-		t.Errorf("%d ProxyProtocolUntrusted events once sources are set, want 0", n)
+	if n := drainEvents(events, "ProxyProtocol"); n != 0 {
+		t.Errorf("%d events after an unrelated config change, want 0", n)
+	}
+
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.ProxyProtocol.TrustedSources = []string{"10.0.0.0/8"} })
+	e.reconcile(p)
+	if c := meta.FindStatusCondition(p.Status.Conditions, ConditionProxyProtocolTrusted); c != nil {
+		t.Errorf("condition %+v stays once sources are set", c)
+	}
+	if n := drainEvents(events, "ProxyProtocol"); n != 0 {
+		t.Errorf("%d events once sources are set, want 0", n)
+	}
+}
+
+// An object made before the operator knew the condition renders the same
+// config after the upgrade, so its config hash already matches.
+func TestProxy_ProxyProtocolWarnsAfterAnUpgrade(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true}
+	})
+	if p.Status.ConfigHash == "" {
+		t.Fatal("no config hash recorded")
+	}
+	meta.RemoveStatusCondition(&p.Status.Conditions, ConditionProxyProtocolTrusted)
+	if err := e.k8s.Status().Update(e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+
+	events := record.NewFakeRecorder(32)
+	e.proxies.Recorder = events
+	e.reconcile(p)
+	wantCondition(t, p, ConditionProxyProtocolTrusted, metav1.ConditionFalse, ReasonNoTrustedSources)
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 1 {
+		t.Errorf("%d ProxyProtocolUntrusted events, want 1", n)
+	}
+	e.reconcile(p)
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 0 {
+		t.Errorf("%d events on the next reconcile, want 0", n)
+	}
+}
+
+func TestProxy_ProxyProtocolTrustingEveryPeerWarnsOnce(t *testing.T) {
+	for _, source := range []string{"0.0.0.0/0", "::/0"} {
+		t.Run(source, func(t *testing.T) {
+			e := newProxyEnv(t)
+			events := record.NewFakeRecorder(32)
+			e.proxies.Recorder = events
+			p := e.running(func(s *synapsev1alpha1.SynapseProxySpec) {
+				s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TrustedSources: []string{"10.0.0.0/8", source}}
+			})
+			wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+			wantCondition(t, p, ConditionProxyProtocolTrusted, metav1.ConditionFalse, ReasonTrustsEveryPeer)
+			if n := drainEvents(events, "ProxyProtocolTrustsAll"); n != 1 {
+				t.Fatalf("%d ProxyProtocolTrustsAll events, want 1", n)
+			}
+			e.reconcile(p)
+			if n := drainEvents(events, "ProxyProtocol"); n != 0 {
+				t.Errorf("%d events on the next reconcile, want 0", n)
+			}
+		})
 	}
 }
 
