@@ -28,6 +28,27 @@ type routesCandidate struct {
 	Files map[string]string
 	// Sticky says a route turns sticky sessions on.
 	Sticky bool
+	// CertNames are the sorted file names of the proxy's certificates
+	// Secret. The check pod gets them as empty files; the routes ConfigMap
+	// never holds them.
+	CertNames []string
+}
+
+// certStubPrefix starts the companion keys that stand for certificate files.
+// The key carries the position, not the name, so a long name cannot make an
+// invalid key; the name is the file name the key is mounted as.
+const certStubPrefix = "certstub."
+
+func certStubKey(i int) string { return fmt.Sprintf("%s%04d", certStubPrefix, i) }
+
+// checkData is what the check's companion holds: the candidate and an empty
+// stub for each certificate file.
+func (c routesCandidate) checkData() map[string]string {
+	d := c.data()
+	for i := range c.CertNames {
+		d[certStubKey(i)] = ""
+	}
+	return d
 }
 
 func (c routesCandidate) data() map[string]string {
@@ -47,6 +68,12 @@ func (c routesCandidate) hash() string {
 	h := sha256.New()
 	for _, n := range names {
 		fmt.Fprintf(h, "%d:%s\n%d:%s\n", len(n), n, len(d[n]), d[n])
+	}
+	if len(c.CertNames) > 0 {
+		fmt.Fprintf(h, "certs\n")
+		for _, n := range c.CertNames {
+			fmt.Fprintf(h, "%d:%s\n", len(n), n)
+		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -81,9 +108,16 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 	// the proxy's configuration is a new key.
 	in.ConfigHash = c.hash() + ":" + secretName
 	in.RetryNotRun = true
-	data := c.data()
+	data := c.checkData()
 	in.Companion = func(m metav1.ObjectMeta) client.Object {
 		return &corev1.ConfigMap{ObjectMeta: m, Data: maps.Clone(data)}
+	}
+	if len(c.CertNames) > 0 {
+		items := make([]corev1.KeyToPath, len(c.CertNames))
+		for i, n := range c.CertNames {
+			items[i] = corev1.KeyToPath{Key: certStubKey(i), Path: n}
+		}
+		in.CompanionViews = append(in.CompanionViews, companionView{Volume: "cert-names", MountPath: proxyCertsDir, Items: items})
 	}
 	if c.Sticky {
 		in.Volumes = append(in.Volumes, corev1.Volume{Name: "sticky-key", VolumeSource: corev1.VolumeSource{
@@ -92,6 +126,16 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 		in.Mounts = append(in.Mounts, corev1.VolumeMount{Name: "sticky-key", MountPath: proxyStickyDir, ReadOnly: true})
 	}
 	return in
+}
+
+// certNames are the sorted file names of a certificates Secret.
+func certNames(s *corev1.Secret) []string {
+	names := make([]string, 0, len(s.Data))
+	for n := range s.Data {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // routesGate holds a routes file back until Synapse accepts it. It is one
@@ -190,6 +234,13 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		return g.unchecked("there are no routes yet and the proxy has no configuration yet")
 	}
 	secretName := configSecretName(&deploy)
+	// Only the names of the certificates go to the check, never their data.
+	var certs corev1.Secret
+	certsErr := g.client.Get(ctx, proxyCertsName(p), &certs)
+	if certsErr != nil && !apierrors.IsNotFound(certsErr) {
+		return false, certsErr
+	}
+	c.CertNames = certNames(&certs)
 
 	if !noRoutes && sameRoutes(live.Data, c.data()) {
 		g.Unchanged = true
@@ -207,6 +258,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 
 	// What the check mounts must be there. Under IfPossible the routes go
 	// out without a check; under Required they wait for it.
+	if apierrors.IsNotFound(certsErr) {
+		return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the certificates Secret does not exist yet")
+	}
 	mounted := []string{secretName}
 	if c.Sticky {
 		mounted = append(mounted, proxyStickyKeyName(p))

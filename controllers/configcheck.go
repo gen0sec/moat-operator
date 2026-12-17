@@ -109,6 +109,17 @@ type checkInput struct {
 	// CompanionVolume and CompanionMountPath say where it is mounted.
 	CompanionVolume    string
 	CompanionMountPath string
+	// CompanionViews mount the companion once more, each showing only the
+	// keys it lists.
+	CompanionViews []companionView
+}
+
+// companionView is a second mount of the companion that maps some of its
+// keys to other file names.
+type companionView struct {
+	Volume    string
+	MountPath string
+	Items     []corev1.KeyToPath
 }
 
 // CheckJobSelector selects the Jobs of every check scope: the operator's
@@ -194,6 +205,20 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	default:
 		source.ConfigMap = &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name}}
 	}
+	mounts := append(slices.Clone(in.Mounts),
+		corev1.VolumeMount{Name: in.CompanionVolume, MountPath: in.CompanionMountPath, ReadOnly: true})
+	volumes := append(slices.Clone(in.Volumes), corev1.Volume{Name: in.CompanionVolume, VolumeSource: source})
+	for _, view := range in.CompanionViews {
+		vs := source.DeepCopy()
+		switch {
+		case vs.Secret != nil:
+			vs.Secret.Items = slices.Clone(view.Items)
+		case vs.ConfigMap != nil:
+			vs.ConfigMap.Items = slices.Clone(view.Items)
+		}
+		mounts = append(mounts, corev1.VolumeMount{Name: view.Volume, MountPath: view.MountPath, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: view.Volume, VolumeSource: *vs})
+	}
 	job := &batchv1.Job{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
 		ObjectMeta: jobMeta,
@@ -231,10 +256,9 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 							SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 						},
 						TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-						VolumeMounts: append(slices.Clone(in.Mounts),
-							corev1.VolumeMount{Name: in.CompanionVolume, MountPath: in.CompanionMountPath, ReadOnly: true}),
+						VolumeMounts:             mounts,
 					}},
-					Volumes: append(slices.Clone(in.Volumes), corev1.Volume{Name: in.CompanionVolume, VolumeSource: source}),
+					Volumes: volumes,
 				},
 			},
 		},

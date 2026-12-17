@@ -206,8 +206,10 @@ func TestRoutesCheck_TheStickyKeyIsMountedOnlyWhenTheRoutesUseIt(t *testing.T) {
 				t.Errorf("sticky-key volume mounted = %v, want %v", got, tc.want)
 			}
 			for _, v := range job.Spec.Template.Spec.Volumes {
-				if strings.Contains(v.Name, "cert") || strings.Contains(v.Name, "tls") {
-					t.Errorf("the check pod mounts %q: it needs no certificates", v.Name)
+				// The certificate names come as empty files from the companion;
+				// no Secret but the config and the sticky key is mounted.
+				if v.Secret != nil && v.Name != "config" && v.Name != "sticky-key" {
+					t.Errorf("the check pod mounts the Secret %q as %q: it needs no certificates", v.Secret.SecretName, v.Name)
 				}
 			}
 			if !tc.want {
