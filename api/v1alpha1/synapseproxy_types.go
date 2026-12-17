@@ -322,6 +322,24 @@ type ProxyProtocolSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=60000
 	TimeoutMs *int32 `json:"timeoutMs,omitempty"`
+
+	// TrustedSources are the peers whose PROXY protocol header the proxy
+	// accepts: IP addresses or CIDRs. Synapse 0.8.11 and newer ignores the
+	// header from every other peer, and with an empty list from all of them,
+	// so the proxy then sees the load balancer's address. Set the addresses
+	// of the load balancers that sit in front of the proxy. Setting it needs
+	// enabled. The list is not taken from trustedProxies: that one names the
+	// layer 7 hops that forward a client address, this one the layer 4 peers
+	// that send the header.
+	// An entry with prefix length 0 (0.0.0.0/0 or ::/0) is accepted but trusts
+	// every peer, so any client can forge its address: the proxy reports it in
+	// the ProxyProtocolTrusted condition and a ProxyProtocolTrustsAll event.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	TrustedSources []string `json:"trustedSources,omitempty"`
 }
 
 // ProxyServerSpec tunes the embedded pingora server (proxy.server in Synapse).

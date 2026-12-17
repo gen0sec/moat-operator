@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net/netip"
 	"path"
 	"reflect"
 	"slices"
@@ -43,6 +44,11 @@ const (
 	// ConditionRoutesValid says whether Synapse accepted the latest routes
 	// the proxy was given, for a proxy that sets spec.configCheck.routes.
 	ConditionRoutesValid = "RoutesValid"
+	// ConditionProxyProtocolTrusted is present, and False, while the PROXY
+	// protocol is on and the peers it trusts are missing or every peer.
+	ConditionProxyProtocolTrusted = "ProxyProtocolTrusted"
+	ReasonNoTrustedSources        = "NoTrustedSources"
+	ReasonTrustsEveryPeer         = "TrustsEveryPeer"
 
 	ReasonRendered          = "Rendered"
 	ReasonInvalidConfig     = "InvalidConfig"
@@ -121,7 +127,11 @@ type proxyOutcome struct {
 	configValid metav1.Condition
 	ready       metav1.Condition
 	configHash  string
-	requeue     time.Duration
+	// recordProxyProtocol says that proxyProtocol, which may be nil, replaces
+	// the ProxyProtocolTrusted condition. A render that failed leaves it.
+	recordProxyProtocol bool
+	proxyProtocol       *metav1.Condition
+	requeue             time.Duration
 	// recordCheck says that configCheck, which may be nil, replaces
 	// status.configCheck.
 	recordCheck bool
@@ -211,6 +221,8 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionTrue, Reason: ReasonRendered,
 		Message: "spec renders to a Synapse configuration"}
 	o.configHash = cfg.Hash
+	o.recordProxyProtocol = true
+	o.proxyProtocol = proxyProtocolTrust(proxy.Spec.ProxyProtocol)
 
 	// Before the routes are looked at: the routes file names the key's path,
 	// and the pods mount the key from their first start.
@@ -574,6 +586,24 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
 	}
+	var trustEvent, trustMessage string
+	if o.recordProxyProtocol {
+		previous := meta.FindStatusCondition(status.Conditions, ConditionProxyProtocolTrusted)
+		if c := o.proxyProtocol; c != nil {
+			// The event follows the transition into a state, which the
+			// condition remembers across an operator upgrade.
+			if previous == nil || previous.Status != c.Status || previous.Reason != c.Reason {
+				trustEvent, trustMessage = "ProxyProtocolUntrusted", c.Message
+				if c.Reason == ReasonTrustsEveryPeer {
+					trustEvent = "ProxyProtocolTrustsAll"
+				}
+			}
+			c.ObservedGeneration = proxy.Generation
+			meta.SetStatusCondition(&status.Conditions, *c)
+		} else {
+			meta.RemoveStatusCondition(&status.Conditions, ConditionProxyProtocolTrusted)
+		}
+	}
 	if c := routesCheckValid(proxy.Spec.ConfigCheck, status.RoutesCheck); c != nil {
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, *c)
@@ -624,7 +654,14 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 	}
 
 	// A patch with nothing in it changes nothing on the server.
-	return r.Status().Patch(ctx, proxy, client.MergeFrom(before))
+	if err := r.Status().Patch(ctx, proxy, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	// After the write: the condition it saved is what stops a repeat.
+	if trustEvent != "" && r.Recorder != nil {
+		r.Recorder.Event(proxy, corev1.EventTypeWarning, trustEvent, trustMessage)
+	}
+	return nil
 }
 
 // serviceAddresses returns where the Service can be reached: its
@@ -958,4 +995,23 @@ func routesCheckChanged() predicate.Funcs {
 			return ok1 && ok2 && !reflect.DeepEqual(o.Status.RoutesCheck, n.Status.RoutesCheck)
 		},
 	}
+}
+
+// proxyProtocolTrust is the ProxyProtocolTrusted condition for a spec, or nil
+// when there is nothing to say.
+func proxyProtocolTrust(pp *synapsev1alpha1.ProxyProtocolSpec) *metav1.Condition {
+	if pp == nil || !pp.Enabled {
+		return nil
+	}
+	if len(pp.TrustedSources) == 0 {
+		return &metav1.Condition{Type: ConditionProxyProtocolTrusted, Status: metav1.ConditionFalse, Reason: ReasonNoTrustedSources,
+			Message: "spec.proxyProtocol.enabled is true and trustedSources is empty: Synapse 0.8.11 and newer ignores the PROXY protocol header from every peer, so the proxy sees the load balancer's address. Set spec.proxyProtocol.trustedSources."}
+	}
+	for _, entry := range pp.TrustedSources {
+		if prefix, err := netip.ParsePrefix(entry); err == nil && prefix.Bits() == 0 {
+			return &metav1.Condition{Type: ConditionProxyProtocolTrusted, Status: metav1.ConditionFalse, Reason: ReasonTrustsEveryPeer,
+				Message: fmt.Sprintf("spec.proxyProtocol.trustedSources has %q, which trusts every peer: any client can forge its address with a PROXY protocol header", entry)}
+		}
+	}
+	return nil
 }
