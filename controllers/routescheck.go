@@ -235,22 +235,40 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 	}
 	secretName := configSecretName(&deploy)
 	// Only the names of the certificates go to the check, never their data.
-	var certs corev1.Secret
-	certsErr := g.client.Get(ctx, proxyCertsName(p), &certs)
-	if certsErr != nil && !apierrors.IsNotFound(certsErr) {
-		return false, certsErr
-	}
-	c.CertNames = certNames(&certs)
-
-	if !noRoutes && sameRoutes(live.Data, c.data()) {
-		g.Unchanged = true
-		// A verdict stays while it is about the routes now live.
-		g.Record = true
-		if rc := p.Status.RoutesCheck; rc != nil && rc.Result != "" && !noDeploy &&
-			rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
-			g.Status = rc.DeepCopy()
+	// The render has just written the Secret, and a cached read may not have
+	// seen that yet, so its names are the ones to use. Without them (the
+	// certificates are not projected into a Secret) the Secret is read.
+	certsMissing := false
+	if len(c.CertNames) == 0 {
+		var certs corev1.Secret
+		switch err := g.client.Get(ctx, proxyCertsName(p), &certs); {
+		case apierrors.IsNotFound(err):
+			certsMissing = true
+		case err != nil:
+			return false, err
 		}
-		return false, nil
+		c.CertNames = certNames(&certs)
+	}
+
+	// Routes that are already live are never held. A verdict about them
+	// stays whatever the check against the current inputs says, until a
+	// check of those inputs has returned.
+	same := !noRoutes && sameRoutes(live.Data, c.data())
+	rc := p.Status.RoutesCheck
+	if same {
+		g.Unchanged = true
+		verdict := rc != nil && rc.Result != "" && !noDeploy
+		if verdict && rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
+			// A verdict stays while it is about the routes now live.
+			g.Record, g.Status = true, rc.DeepCopy()
+			return false, nil
+		}
+		// Only a pass is about routes that run. A refusal is about a
+		// candidate that was held, and goes when the routes are back.
+		if !verdict || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+			g.Record = true
+			return false, nil
+		}
 	}
 	if noDeploy {
 		return g.cannotCheck(routesCheckInput(p, "", "", g.policy, c).Key(), "the proxy has no Deployment to check the routes against")
@@ -258,7 +276,10 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 
 	// What the check mounts must be there. Under IfPossible the routes go
 	// out without a check; under Required they wait for it.
-	if apierrors.IsNotFound(certsErr) {
+	if certsMissing {
+		if same {
+			return false, nil
+		}
 		return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the certificates Secret does not exist yet")
 	}
 	mounted := []string{secretName}
@@ -270,6 +291,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		var s corev1.Secret
 		err := g.client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: name}, &s)
 		if name == "" || apierrors.IsNotFound(err) {
+			if same {
+				return false, nil
+			}
 			return g.cannotCheck(routesCheckInput(p, secretName, "", g.policy, c).Key(), "the Secret the check mounts does not exist yet")
 		}
 		if err != nil {
@@ -308,19 +332,30 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	if d.Record && d.Status != nil {
+	// A check of routes that are live only replaces the verdict on a result.
+	if d.Record && d.Status != nil && !(same && d.Status.Result == synapsev1alpha1.ConfigCheckNotRun) {
 		g.Record = true
 		g.Status = &synapsev1alpha1.RoutesCheckStatus{Hash: d.Status.Hash, Result: d.Status.Result}
 		switch d.Status.Result {
 		case synapsev1alpha1.ConfigCheckFailed:
 			g.Status.Message = d.Message
-			g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
+			if same {
+				g.warn(ReasonCheckConfigFailed, "the routes in use were refused against the current certificates and configuration: %s", d.Message)
+			} else {
+				g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
+			}
 		case synapsev1alpha1.ConfigCheckNotRun:
 			g.Status.Message = d.Event
 		}
 	}
 	if d.Event != "" {
 		g.warn(ReasonCheckConfigNotRun, "%s", d.Event)
+	}
+	if same {
+		// Nothing is held: the routes are in use. A pending check is looked
+		// at again.
+		g.Requeue = d.Requeue
+		return false, nil
 	}
 	if d.Held {
 		if !d.Record && !d.Invalid && d.Reason != "" {
