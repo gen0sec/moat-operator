@@ -586,17 +586,17 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
 	}
+	var trustEvent, trustMessage string
 	if o.recordProxyProtocol {
 		previous := meta.FindStatusCondition(status.Conditions, ConditionProxyProtocolTrusted)
 		if c := o.proxyProtocol; c != nil {
 			// The event follows the transition into a state, which the
 			// condition remembers across an operator upgrade.
-			if (previous == nil || previous.Status != c.Status || previous.Reason != c.Reason) && r.Recorder != nil {
-				event := "ProxyProtocolUntrusted"
+			if previous == nil || previous.Status != c.Status || previous.Reason != c.Reason {
+				trustEvent, trustMessage = "ProxyProtocolUntrusted", c.Message
 				if c.Reason == ReasonTrustsEveryPeer {
-					event = "ProxyProtocolTrustsAll"
+					trustEvent = "ProxyProtocolTrustsAll"
 				}
-				r.Recorder.Event(proxy, corev1.EventTypeWarning, event, c.Message)
 			}
 			c.ObservedGeneration = proxy.Generation
 			meta.SetStatusCondition(&status.Conditions, *c)
@@ -654,7 +654,14 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 	}
 
 	// A patch with nothing in it changes nothing on the server.
-	return r.Status().Patch(ctx, proxy, client.MergeFrom(before))
+	if err := r.Status().Patch(ctx, proxy, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	// After the write: the condition it saved is what stops a repeat.
+	if trustEvent != "" && r.Recorder != nil {
+		r.Recorder.Event(proxy, corev1.EventTypeWarning, trustEvent, trustMessage)
+	}
+	return nil
 }
 
 // serviceAddresses returns where the Service can be reached: its

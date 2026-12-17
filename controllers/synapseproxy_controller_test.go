@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -798,5 +799,44 @@ func TestProxy_NoWarningWithoutProxyProtocol(t *testing.T) {
 		if ev := <-events.Events; strings.Contains(ev, "ProxyProtocolUntrusted") {
 			t.Errorf("unexpected event %q", ev)
 		}
+	}
+}
+
+// The condition is what keeps the event from repeating, so the event waits
+// for the status that holds the condition to be written.
+func TestProxy_ProxyProtocolEventWaitsForTheStatusWrite(t *testing.T) {
+	e := newProxyEnv(t)
+	events := record.NewFakeRecorder(32)
+	e.proxies.Recorder = events
+	watch, err := client.NewWithWatch(apiServer(t), client.Options{Scheme: proxyTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failures := 0
+	e.proxies.Client = interceptor.NewClient(watch, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*synapsev1alpha1.SynapseProxy); ok && failures == 0 {
+				failures++
+				return fmt.Errorf("status patch refused")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	p := e.proxy(func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true}
+	})
+	e.renderRoutes(p)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}
+	if _, err := e.proxies.Reconcile(e.ctx, req); err == nil {
+		t.Fatal("the first reconcile did not fail; the status patch was not refused")
+	}
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 0 {
+		t.Errorf("%d events before the status was written, want 0", n)
+	}
+	e.reconcile(p)
+	e.reconcile(p)
+	if n := drainEvents(events, "ProxyProtocolUntrusted"); n != 1 {
+		t.Errorf("%d events after the retry, want 1", n)
 	}
 }
