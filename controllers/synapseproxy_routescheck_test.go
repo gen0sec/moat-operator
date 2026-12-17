@@ -379,14 +379,16 @@ func TestRoutesCheck_ARevertClearsAStaleRefusal(t *testing.T) {
 	if err := e.k8s.Delete(e.ctx, ing); err != nil {
 		t.Fatal(err)
 	}
+	// The refusal may have taken the place of one of the routes in use, so
+	// they are checked again; their result replaces it.
+	e.renderRoutes(p)
+	live := e.newRoutesJob(job)
+	e.renderRoutes(p)
+	e.ran(live, 0, "")
 	e.renderRoutes(p)
 	e.reloaded(p)
-	if p.Status.RoutesCheck != nil {
-		t.Errorf("a reverted routes file still reports %+v", p.Status.RoutesCheck)
-	}
-	e.reconcile(p)
-	if meta.FindStatusCondition(p.Status.Conditions, ConditionRoutesValid) != nil {
-		t.Error("RoutesValid outlived the refused change")
+	if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckPassed {
+		t.Errorf("a reverted routes file reports %+v, want the result of the routes in use", rc)
 	}
 }
 
