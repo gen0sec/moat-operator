@@ -101,6 +101,11 @@ type IngressReconciler struct {
 	// written. It returns true to hold the routes back: nothing is
 	// written, and the pods keep the routes they have.
 	RoutesGate func(ctx context.Context, c routesCandidate) (hold bool, err error)
+	// TenantPages, when set, admits the response pages that tenants keep in
+	// their own ConfigMaps. It runs once every claim is known, and leaves
+	// the sets that passed in m.tenantPassed. Without it the annotation that
+	// names such a ConfigMap is refused.
+	TenantPages func(ctx context.Context, m *renderModel) error
 	// HostOwnership gives a host to the namespace whose object claimed it
 	// first: another namespace's rule, server-alias or TLS host for it is
 	// left out and reported. Off, the first source in render order wins.
@@ -616,6 +621,13 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 	}
 
 	m.holdOwnedHosts(logger)
+
+	if r.TenantPages != nil {
+		if err := r.TenantPages(ctx, m); err != nil {
+			mRenderErrTotal.Inc()
+			return false, 0, 0, err
+		}
+	}
 
 	// A solver that the file has no place for, now that every host is
 	// known.

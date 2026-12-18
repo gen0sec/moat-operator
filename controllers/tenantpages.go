@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -136,6 +137,10 @@ func resolveTenantPages(cm *corev1.ConfigMap) (ts *tenantSet, unknown []string, 
 	return &tenantSet{Namespace: cm.Namespace, Name: cm.Name, ID: id, Set: set, Hash: set.Hash()}, unknown, "", ""
 }
 
+// errLedgerTaken says the ledger's name is held by a ConfigMap that is not the
+// proxy's.
+var errLedgerTaken = errors.New("exists and does not belong to this SynapseProxy")
+
 // readTenantLedger reads the ledger of the proxy. A ledger that is not the
 // proxy's own is an error: nothing is written over it.
 func readTenantLedger(ctx context.Context, rd client.Reader, p *synapsev1alpha1.SynapseProxy) (tenantLedger, bool, error) {
@@ -144,7 +149,7 @@ func readTenantLedger(ctx context.Context, rd client.Reader, p *synapsev1alpha1.
 		return nil, false, client.IgnoreNotFound(err)
 	}
 	if !metav1.IsControlledBy(&cm, p) {
-		return nil, true, fmt.Errorf("ConfigMap %s exists and does not belong to this SynapseProxy", cm.Name)
+		return nil, true, fmt.Errorf("%w: ConfigMap %s", errLedgerTaken, cm.Name)
 	}
 	l := tenantLedger{}
 	if raw := cm.Data[responsePagesIndexKey]; raw != "" {

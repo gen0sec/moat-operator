@@ -122,6 +122,8 @@ rules:
       - delete
   # Each proxy's routes, and its host claim ledger `<proxy>-host-claims`: a
   # ConfigMap the proxy controls, read live and written when a claim is new.
+  # `<proxy>-tenant-pages` is the ledger of tenant page checks: it is deleted
+  # when tenant ConfigMaps are switched off.
   - apiGroups:
       - ""
     resources:
@@ -132,6 +134,7 @@ rules:
       - watch
       - create
       - update
+      - delete
   # Where the routes come from, and which proxy serves which class.
   - apiGroups:
       - networking.k8s.io

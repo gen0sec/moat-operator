@@ -175,6 +175,9 @@ type annSettings struct {
 	// pageSet is the response page set the object chooses for its hosts, ""
 	// for none.
 	pageSet string
+	// tenantPages is the ConfigMap, in the object's namespace, that holds the
+	// response pages the object chooses for its hosts, "" for none.
+	tenantPages string
 	// useRegex mirrors nginx `nginx.ingress.kubernetes.io/use-regex: "true"`:
 	// the Ingress's paths are POSIX regexes, rendered as synapse `match_expr`
 	// regex routes rather than longest-prefix paths.
@@ -291,6 +294,10 @@ type renderModel struct {
 	// hostPageSet is the response page set each host chose, from the first
 	// object of its owner to ask (see claimResponsePages).
 	hostPageSet map[string]pageSetClaim
+	// hostTenantPages is the tenant ConfigMap each host chose, under the
+	// same rules; tenantPassed are the sets of those that passed their check.
+	hostTenantPages map[string]tenantClaim
+	tenantPassed    []passedTenantSet
 	// hostOwner is, by hostKey, the namespace of the first object to program
 	// a route on each host; settingSaid the refusals already told.
 	hostOwner   map[string]string
@@ -1206,6 +1213,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	s.upstreamTLS = parseUpstreamTLS(ann)
 	s.hsts = parseHSTS(ann)
 	s.pageSet = strings.TrimSpace(ann[annPrefix+"response-pages"])
+	s.tenantPages = strings.TrimSpace(ann[annPrefix+"response-pages-configmap"])
 
 	// backend-protocol: HTTPS ⇒ TLS to upstream. synapse-compat key
 	// first, then nginx-compat.

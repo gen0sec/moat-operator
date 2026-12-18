@@ -8,6 +8,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Synapse refuses a file whose `hsts` has `preload` without a max age of a
@@ -257,10 +259,20 @@ type pageSetClaim struct {
 // a namespace that is not the owner's, leaves the host the global pages, and
 // is told to obj as a Warning. The route itself is never refused.
 func (r *IngressReconciler) claimResponsePages(m *renderModel, obj client.Object, host string, a annSettings) {
+	from := obj.GetNamespace() + "/" + obj.GetName()
+	if a.tenantPages != "" {
+		if a.pageSet == "" {
+			r.claimTenantPages(m, obj, host, a)
+			return
+		}
+		if m.sayOnce("tenantwins\x00" + from + "\x00" + hostKey(host)) {
+			r.emit(obj, corev1.EventTypeWarning, "ResponsePagesConfigMapIgnored",
+				"host %s: the annotation response-pages names a set, so the response-pages-configmap %q is ignored", host, a.tenantPages)
+		}
+	}
 	if a.pageSet == "" {
 		return
 	}
-	from := obj.GetNamespace() + "/" + obj.GetName()
 	if owner, ok := m.hostSettingOwner(host); ok && owner != obj.GetNamespace() {
 		if m.sayOnce("notowner\x00" + from + "\x00" + hostKey(host)) {
 			r.emit(obj, corev1.EventTypeWarning, "ResponsePageSetNotOwner",
@@ -274,6 +286,11 @@ func (r *IngressReconciler) claimResponsePages(m *renderModel, obj client.Object
 			r.emit(obj, corev1.EventTypeWarning, "ResponsePageSetUnknown",
 				"the response page set %q of host %s does not exist in spec.responsePages.sets; the host serves the global pages", a.pageSet, host)
 		}
+		return
+	}
+	if have, ok := m.hostTenantPages[host]; ok {
+		r.hostSettingConflict(m, obj, host, "response page sets",
+			"already has the tenant ConfigMap "+have.cm.Name+" from "+have.from+" (first-writer-wins)")
 		return
 	}
 	have, ok := m.hostPageSet[host]
@@ -353,4 +370,47 @@ func writeHSTS(b *strings.Builder, indent string, p hstsPolicy) {
 	if p.preload {
 		fmt.Fprintf(b, "%s  preload: true\n", indent)
 	}
+}
+
+// claimTenantPages gives host the tenant ConfigMap obj names, under the rules
+// of claimResponsePages. The name is a ConfigMap of obj's own namespace. It is
+// only a claim: the pages are used once the check has passed it.
+func (r *IngressReconciler) claimTenantPages(m *renderModel, obj client.Object, host string, a annSettings) {
+	from := obj.GetNamespace() + "/" + obj.GetName()
+	refuse := func(reason, why string) {
+		if m.sayOnce(reason + "\x00" + from + "\x00" + hostKey(host)) {
+			r.emit(obj, corev1.EventTypeWarning, reason,
+				"host %s: the response-pages-configmap %q %s; the host serves the global pages", host, a.tenantPages, why)
+		}
+	}
+	if r.TenantPages == nil {
+		refuse("ResponsePagesConfigMapNotAllowed", "is not used: tenant ConfigMaps are not enabled for this proxy")
+		return
+	}
+	if errs := validation.IsDNS1123Subdomain(a.tenantPages); len(errs) > 0 {
+		refuse("ResponsePagesConfigMapRefused", "is not the name of a ConfigMap in "+obj.GetNamespace())
+		return
+	}
+	if owner, ok := m.hostSettingOwner(host); ok && owner != obj.GetNamespace() {
+		refuse("ResponsePagesConfigMapNotOwner", "does not apply: host belongs to namespace "+owner+", which had it first")
+		return
+	}
+	claim := tenantClaim{cm: types.NamespacedName{Namespace: obj.GetNamespace(), Name: a.tenantPages}, from: from}
+	if have, ok := m.hostTenantPages[host]; ok {
+		if have.cm == claim.cm {
+			return
+		}
+		r.hostSettingConflict(m, obj, host, "response page sets",
+			"already has the tenant ConfigMap "+have.cm.Name+" from "+have.from+" (first-writer-wins)")
+		return
+	}
+	if have, ok := m.hostPageSet[host]; ok {
+		r.hostSettingConflict(m, obj, host, "response page sets",
+			"already has the response page set "+have.set+" from "+have.from+" (first-writer-wins)")
+		return
+	}
+	if m.hostTenantPages == nil {
+		m.hostTenantPages = map[string]tenantClaim{}
+	}
+	m.hostTenantPages[host] = claim
 }
