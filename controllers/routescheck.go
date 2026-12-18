@@ -155,6 +155,10 @@ type routesGate struct {
 	Held bool
 	// Requeue is when to look at a held candidate again.
 	Requeue time.Duration
+	// Blamed are the objects that brought what a fresh refusal of a held
+	// candidate is about, when that can be told. They are warned once the
+	// verdict is recorded.
+	Blamed []blamedObject
 	// Record says status.routesCheck is to become Status, which is nil to
 	// clear it. Without it the status stays as it is.
 	Record bool
@@ -362,6 +366,7 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 				g.warn(ReasonCheckConfigFailed, "the routes in use were refused against the current certificates and configuration: %s", d.Message)
 			} else {
 				g.warn(ReasonCheckConfigFailed, "the routes were held back: %s", d.Message)
+				g.Blamed = blameRefusal(live.Data[UpstreamsKey], c)
 			}
 		case synapsev1alpha1.ConfigCheckNotRun:
 			g.Status.Message = d.Event

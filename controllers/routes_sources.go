@@ -142,3 +142,62 @@ func asMap(v any) map[string]any {
 func sortedAnyKeys(m map[string]any) []string {
 	return slices.Sorted(maps.Keys(m))
 }
+
+// maxBlamedObjects is how many objects a refused change may name. Past it
+// the change is too wide to say whose it is, and only the proxy is told.
+const maxBlamedObjects = 20
+
+// blamedObject is an object that brought a part of a refused change, and the
+// hosts of that part.
+type blamedObject struct {
+	obj   client.Object
+	hosts []string
+}
+
+// blameRefusal names the objects that brought what a candidate changes in
+// the live routes file. It names none when it cannot be sure: a file that
+// cannot be read, no sources, or too many objects.
+func blameRefusal(live string, c routesCandidate) []blamedObject {
+	if c.Sources == nil {
+		return nil
+	}
+	parts, err := changedRouteParts(live, c.Upstreams)
+	if err != nil {
+		return nil
+	}
+	byKey := map[string]*blamedObject{}
+	var order []string
+	add := func(o client.Object, host string) {
+		if o == nil {
+			return
+		}
+		key := ownerKey(o)
+		b := byKey[key]
+		if b == nil {
+			b = &blamedObject{obj: o}
+			byKey[key] = b
+			order = append(order, key)
+		}
+		if !slices.Contains(b.hosts, host) {
+			b.hosts = append(b.hosts, host)
+		}
+	}
+	for _, rp := range parts.routes {
+		add(c.Sources.routeFrom(rp.host, rp.path), rp.host)
+	}
+	for _, h := range parts.hosts {
+		for _, o := range c.Sources.hostSources(h) {
+			add(o, h)
+		}
+	}
+	if len(order) > maxBlamedObjects {
+		return nil
+	}
+	slices.Sort(order)
+	out := make([]blamedObject, 0, len(order))
+	for _, k := range order {
+		slices.Sort(byKey[k].hosts)
+		out = append(out, *byKey[k])
+	}
+	return out
+}
