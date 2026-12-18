@@ -7,6 +7,7 @@
 #                       into the cluster from the local Docker, and pulled
 #                       into that first if it is not there.
 #   E2E_RUN=REGEXP      run only the tests whose names match (go test -run)
+#   E2E_TIMEOUT         the go test timeout of the whole suite; 55m unless set
 #   E2E_KEEP=1          leave the cluster running afterwards
 #   E2E_K3S_IMAGE       the k3s image; cluster.sh has the default
 #   E2E_CLUSTER         the name of the cluster's container
@@ -131,4 +132,4 @@ export E2E_HTTP_ADDR E2E_HTTPS_ADDR
 cd "$root"
 # Well under the time a CI job is given, so that a run that hangs ends here,
 # with a stack and the cluster's state, and not when the job is cancelled.
-go test -tags e2e -count=1 -v -timeout 45m -run "${E2E_RUN:-.}" ./test/e2e/...
+go test -tags e2e -count=1 -v -timeout "${E2E_TIMEOUT:-55m}" -run "${E2E_RUN:-.}" ./test/e2e/...

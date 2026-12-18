@@ -82,6 +82,12 @@ const (
 	// steps can be over in a second.
 	soon       = 2 * time.Minute
 	afterASync = 5 * time.Minute
+	// How long a namespace of the last test is given to go. Its proxy pods
+	// take up to 45 s to stop (a 15 s preStop, then the grace period), and
+	// k3s's ServiceLB puts a finalizer on every LoadBalancer Service that is
+	// only removed once its load-balancer pods are gone. A namespace has been
+	// seen Terminating for over two minutes, so this is longer than soon.
+	teardown = 6 * time.Minute
 )
 
 var proxyKey = types.NamespacedName{Namespace: proxyNamespace, Name: "edge"}
@@ -186,7 +192,7 @@ func (c *cluster) clear(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, soon, "what an earlier run left is removed", func() string {
+	took := eventually(t, teardown, "what an earlier run left is removed", func() string {
 		for _, obj := range leftovers {
 			if err := c.k8s.Get(c.ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
 				return fmt.Sprintf("%T %s is still there (%v)", obj, obj.GetName(), err)
@@ -194,6 +200,7 @@ func (c *cluster) clear(t *testing.T) {
 		}
 		return ""
 	})
+	t.Logf("what an earlier run left was removed after %s", took)
 }
 
 // backend is a Deployment of the test's HTTP server and the Service in front
