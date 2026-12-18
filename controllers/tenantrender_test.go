@@ -7,10 +7,13 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
 
 const tenantAnn = "response-pages-configmap"
@@ -189,14 +192,16 @@ func TestTenantRender_AnAdminResponsePagesClaimWins(t *testing.T) {
 	both := annotated(ingressIn("a", "shop", "shop.example.com", "/"), pageSetKey, "strict", tenantAnn, "pages")
 	first := annotated(ingressIn("a", "first", "first.example.com", "/"), pageSetKey, "strict")
 	second := hstsRoute("a", "second", "first.example.com", "/x", tenantAnn, "pages")
-	r := setsReconciler(t, &objEvents{}, setsPages("<p>s</p>"), false, both, first, second,
+	early := hstsRoute("a", "0-early", "late.example.com", "/", tenantAnn, "pages")
+	late := annotated(ingressIn("a", "z-late", "late.example.com", "/y"), pageSetKey, "strict")
+	r := setsReconciler(t, &objEvents{}, setsPages("<p>s</p>"), false, both, first, second, early, late,
 		tenantPagesCM("a", "pages", tenantT0, "<p>mine</p>"))
 	passTenants(r, "a/pages")
 	data := setsRender(t, r)
 	if got := tenantKeys(data); len(got) != 0 {
 		t.Errorf("tenant files although admin sets claim every host: %v", got)
 	}
-	for _, h := range []string{"shop.example.com", "first.example.com"} {
+	for _, h := range []string{"shop.example.com", "first.example.com", "late.example.com"} {
 		if got := hostBlock(t, data[UpstreamsKey], h); !strings.Contains(got, strictBlock) {
 			t.Errorf("%s lost the admin set:\n%s", h, got)
 		}
@@ -283,5 +288,134 @@ func TestTenantRender_OverflowDropsTheNewestSetFirst(t *testing.T) {
 	}
 	if size2 > maxRoutesConfigMapBytes {
 		t.Errorf("the ConfigMap holds %d bytes, over %d", size2, maxRoutesConfigMapBytes)
+	}
+}
+
+// settleTenant renders and passes every check Job, until a render leaves
+// nothing to pass.
+func settleTenant(e *proxyEnv, p *synapsev1alpha1.SynapseProxy, done map[string]bool) {
+	e.t.Helper()
+	if _, err := e.routes.Reconcile(e.ctx, reqFor(p)); err != nil {
+		e.t.Fatal(err)
+	}
+	for range 8 {
+		e.renderRoutes(p)
+		e.renderRoutes(p)
+		fresh := false
+		for _, j := range append(e.routesJobs(), e.tenantJobs()...) {
+			if !done[j.Name] {
+				done[j.Name] = true
+				fresh = true
+				e.ran(j, 0, "")
+			}
+		}
+		if !fresh {
+			return
+		}
+	}
+	e.t.Fatal("the checks do not settle")
+}
+
+func (e *proxyEnv) liveRoutesData(p *synapsev1alpha1.SynapseProxy) map[string]string {
+	e.t.Helper()
+	var cm corev1.ConfigMap
+	if !e.get(proxyUpstreamsName(p).Name, &cm) {
+		e.t.Fatal("no routes ConfigMap")
+	}
+	return cm.Data
+}
+
+func anyValueHas(data map[string]string, sub string) bool {
+	for _, v := range data {
+		if strings.Contains(v, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdingRoutesJob renders until some routes check holds a candidate whose
+// file `file` equals want, running the checks that hold something else on
+// the way. It fails when the live ConfigMap gets the content first.
+func holdingRoutesJob(e *proxyEnv, p *synapsev1alpha1.SynapseProxy, file, want string, done map[string]bool) batchv1.Job {
+	e.t.Helper()
+	for range 8 {
+		e.renderRoutes(p)
+		e.renderRoutes(p)
+		if e.liveRoutesData(p)[file] == want {
+			e.t.Fatalf("%q is live before a routes check passed it", want)
+		}
+		for _, j := range e.routesJobs() {
+			var c corev1.ConfigMap
+			if e.get(j.Name, &c) && c.Data[file] == want && !done[j.Name] {
+				return j
+			}
+		}
+		for _, j := range e.routesJobs() {
+			if !done[j.Name] {
+				done[j.Name] = true
+				e.ran(j, 0, "")
+			}
+		}
+	}
+	e.t.Fatalf("no routes check holds %q for %s", want, file)
+	return batchv1.Job{}
+}
+
+func TestTenantRender_AnEditedSetRendersOnlyAfterItsCheckAndTheRoutesCheckPass(t *testing.T) {
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claimRoute(e, p, "a.example.com", map[string]string{tenantAnnotation: "tenant"})
+	done := map[string]bool{}
+	settleTenant(e, p, done)
+	file := tenantFile(e.ns, "tenant", "block.html")
+	if got := e.liveRoutesData(p)[file]; got != "<p>one</p>" {
+		t.Fatalf("the passed set is not rendered: %q; %v", got, tenantKeys(e.liveRoutesData(p)))
+	}
+
+	e.setTenantCM("tenant", page("<p>two</p>"))
+	e.renderRoutes(p)
+	e.renderRoutes(p)
+	if anyValueHas(e.liveRoutesData(p), "<p>two</p>") {
+		t.Fatalf("edited content is served before its check passed")
+	}
+
+	for _, j := range e.tenantJobs() {
+		if !done[j.Name] {
+			done[j.Name] = true
+			e.ran(j, 0, "")
+		}
+	}
+	holding := holdingRoutesJob(e, p, file, "<p>two</p>", done)
+	if anyValueHas(e.liveRoutesData(p), "<p>two</p>") {
+		t.Fatalf("edited content is served before the routes check passed it")
+	}
+	done[holding.Name] = true
+	e.ran(holding, 0, "")
+	e.renderRoutes(p)
+	if got := e.liveRoutesData(p)[file]; got != "<p>two</p>" {
+		t.Errorf("the edited set is not rendered after both checks: %q", got)
+	}
+}
+
+func TestTenantRender_TheWholeCandidateGoesThroughTheRoutesCheck(t *testing.T) {
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claimRoute(e, p, "a.example.com", map[string]string{tenantAnnotation: "tenant"})
+	e.renderRoutes(p)
+	e.renderRoutes(p)
+	for _, j := range e.tenantJobs() {
+		e.ran(j, 0, "")
+	}
+	file := tenantFile(e.ns, "tenant", "block.html")
+	job := holdingRoutesJob(e, p, file, "<p>one</p>", map[string]bool{})
+	var c corev1.ConfigMap
+	if !e.get(job.Name, &c) || !strings.Contains(c.Data[UpstreamsKey], file) {
+		t.Fatalf("the routes check holds the tenant file but not the routes that name it")
+	}
+	if _, ok := e.liveRoutesData(p)[file]; ok {
+		t.Fatal("the tenant file was written before the routes check passed it")
 	}
 }
