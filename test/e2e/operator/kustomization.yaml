@@ -1,11 +1,13 @@
 # The operator as the end-to-end test installs it: the one in config/, built
-# from this tree as synapse-operator:local, running SynapseProxy resources.
+# from this tree as synapse-operator:local, running SynapseProxy and
+# SynapseAgent resources.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
   - ../../../config
   - ../../../config/proxy-controller
+  - ../../../config/agent-controller
 
 patches:
   - target:
@@ -15,3 +17,15 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/args/-
         value: --proxy-controller
+  - target:
+      kind: Deployment
+      name: synapse-operator
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --agent-controller
+      # The cluster has no registry to pull the default, a digest, from: run.sh
+      # loads busybox under this name.
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --baseline-cleanup-image=synapse-operator-e2e-cleanup:local
