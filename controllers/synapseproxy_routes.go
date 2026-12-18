@@ -428,6 +428,9 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return false
 	})
 
+	if err := r.indexTenantPages(mgr); err != nil {
+		return err
+	}
 	b := ctrl.NewControllerManagedBy(mgr).
 		// Named explicitly: the proxy's own controller is also `For` this kind.
 		Named("synapse-proxy-routes").
@@ -435,6 +438,9 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The outputs: put back what someone edited or deleted.
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Secret{}).
+		// A tenant edits its page set where the proxy does not own it. Only
+		// the metadata is watched: the set is read when it is rendered.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.tenantPageReaders), builder.OnlyMetadata).
 		Watches(&networkingv1.Ingress{}, everyProxy).
 		Watches(&networkingv1.IngressClass{}, everyProxy).
 		// Backend addresses, and the address of the proxy's own Service.
