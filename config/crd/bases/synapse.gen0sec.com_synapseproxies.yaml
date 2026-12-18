@@ -1383,6 +1383,17 @@ spec:
                   come from a ConfigMap; the operator checks them with the proxy's own
                   image before the proxy serves them. It takes Synapse 0.8.10 or newer.
                 properties:
+                  allowTenantConfigMaps:
+                    description: |-
+                      AllowTenantConfigMaps lets a route name a ConfigMap of its own
+                      namespace with the annotation
+                      synapse.gen0sec.com/response-pages-configmap. Its templates are read
+                      from the fixed keys <page>.<html|json|txt> (block, deny, challenge,
+                      challenge_failed, rate_limited, error, request_error), at most 64 KiB
+                      in all. Synapse checks each set in a Job of its own, and a set is used
+                      only once that check has passed, whatever the policy. It needs
+                      spec.configCheck.routes: true and a policy other than Off.
+                    type: boolean
                   block:
                     description: Block is the page of a request the WAF blocks.
                     properties:
@@ -2447,6 +2458,12 @@ spec:
                 reached on the node''s own ports'
               rule: '!has(self.hostNetwork) || !self.hostNetwork || !has(self.service)
                 || !has(self.service.type) || self.service.type == ''ClusterIP'''
+            - message: 'allowTenantConfigMaps needs configCheck.routes: true and a
+                policy other than Off'
+              rule: '!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps)
+                || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck)
+                && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy)
+                || self.configCheck.policy != ''Off''))'
           status:
             description: SynapseProxyStatus is the observed state of a SynapseProxy.
             properties:

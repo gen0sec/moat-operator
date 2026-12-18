@@ -33,6 +33,9 @@ const (
 	// proxyPartRoutesCheck is the scope of the checks of a routes file. A
 	// proxy has one check of each scope at a time.
 	proxyPartRoutesCheck = "routes-check"
+	// proxyPartTenantPagesCheck is the scope of the checks of tenant page
+	// sets. A proxy has one such check at a time.
+	proxyPartTenantPagesCheck = "tenant-pages-check"
 	// checkForLabel names the proxy a check belongs to. It is not proxyLabel:
 	// the workload's selector and Service select on that one.
 	checkForLabel = "synapse.gen0sec.com/check-for"
@@ -125,7 +128,7 @@ type companionView struct {
 // CheckJobSelector selects the Jobs of every check scope: the operator's
 // cache of Jobs holds those and no others.
 func CheckJobSelector() labels.Selector {
-	req, err := labels.NewRequirement(proxyPartLabel, selection.In, []string{proxyPartCheck, proxyPartRoutesCheck})
+	req, err := labels.NewRequirement(proxyPartLabel, selection.In, []string{proxyPartCheck, proxyPartRoutesCheck, proxyPartTenantPagesCheck})
 	if err != nil {
 		panic(err)
 	}
@@ -158,8 +161,11 @@ func checkName(in checkInput) string {
 		id = hex.EncodeToString(sum[:])
 	}
 	suffix := "-chk-" + id[:8]
-	if in.part() == proxyPartRoutesCheck {
+	switch in.part() {
+	case proxyPartRoutesCheck:
 		suffix = "-rchk-" + id[:8]
+	case proxyPartTenantPagesCheck:
+		suffix = "-tchk-" + id[:8]
 	}
 	name := in.Owner.GetName()
 	if over := len(name) + len(suffix) - 63; over > 0 {

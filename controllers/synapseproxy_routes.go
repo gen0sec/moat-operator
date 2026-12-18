@@ -189,6 +189,17 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		gate = &routesGate{client: r.Client, checker: r.Checker, recorder: r.Recorder, proxy: &proxy, policy: checkPolicy(cc)}
 		render.RoutesGate = gate.Check
 	}
+	var tenants *tenantStep
+	if pages := proxy.Spec.ResponsePages; pages != nil && pages.AllowTenantConfigMaps && gate != nil {
+		var reader client.Reader = r.Client
+		if r.Reader != nil {
+			reader = r.Reader
+		}
+		tenants = &tenantStep{client: r.Client, reader: reader, checker: r.Checker, recorder: r.Recorder, proxy: &proxy}
+		render.TenantPages = tenants.Run
+	} else if err := r.dropTenantPages(ctx, &proxy); err != nil {
+		return ctrl.Result{}, err
+	}
 	var claimsNotRecorded bool
 	if _, _, _, err = render.renderCounting(ctx, new(int), &claimsNotRecorded); err != nil {
 		// It is retried, but until it succeeds the proxy serves the routes
@@ -227,10 +238,39 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
-	if gate != nil && gate.Requeue > 0 {
-		return ctrl.Result{RequeueAfter: gate.Requeue}, nil
+	var wait time.Duration
+	if gate != nil {
+		wait = gate.Requeue
 	}
-	return ctrl.Result{}, nil
+	if tenants != nil && tenants.Requeue > 0 && (wait == 0 || tenants.Requeue < wait) {
+		wait = tenants.Requeue
+	}
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// dropTenantPages removes what tenant ConfigMaps left behind once they are
+// switched off: the ledger and the check Jobs.
+func (r *SynapseRouteReconciler) dropTenantPages(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy) error {
+	if err := deleteTenantLedger(ctx, r.Client, proxy); err != nil {
+		return err
+	}
+	if r.NoJobs {
+		return nil
+	}
+	var jobs batchv1.JobList
+	if err := r.List(ctx, &jobs, client.InNamespace(proxy.Namespace), client.MatchingLabels{proxyPartLabel: proxyPartTenantPagesCheck, checkForLabel: proxy.Name}); err != nil {
+		return err
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		if !metav1.IsControlledBy(j, proxy) {
+			continue
+		}
+		if err := r.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // recordRoutesCheck writes the verdict on the routes to status.routesCheck,
