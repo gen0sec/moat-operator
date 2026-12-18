@@ -191,6 +191,26 @@ func TestTenantPageReaders_FollowAnHTTPRouteThatNamesTheConfigMap(t *testing.T) 
 	}
 }
 
+func TestTenantPageReaders_IgnoreHTTPRoutesWhileTheGatewayAPIIsOff(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{synapsev1alpha1.AddToScheme, gwv1.Install, networkingv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on := testProxy("ns", "on")
+	withTenants(synapsev1alpha1.ConfigCheckIfPossible)(&on.Spec)
+	route := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "r", Annotations: map[string]string{tenantAnnotation: "claimed"}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(on, route).
+		WithIndex(&networkingv1.Ingress{}, ingressTenantPagesIndex, tenantPagesIndexer).
+		WithIndex(&gwv1.HTTPRoute{}, httpRouteTenantPagesIndex, tenantPagesIndexer).Build()
+	r := &SynapseRouteReconciler{Client: c}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "claimed"}}
+	if got := mapped(r.tenantPageReaders(context.Background(), cm)); len(got) != 0 {
+		t.Errorf("maps to %v with the Gateway API off", got)
+	}
+}
+
 // A refused set stays refused until the tenant edits it: the check is not
 // repeated while the ConfigMap is as it was. When the edit comes, nothing but
 // the ConfigMap changes, and the set must still reach the routes.

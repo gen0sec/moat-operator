@@ -439,8 +439,13 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Secret{}).
 		// A tenant edits its page set where the proxy does not own it. Only
-		// the metadata is watched: the set is read when it is rendered.
-		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.tenantPageReaders), builder.OnlyMetadata).
+		// the metadata is watched: the set is read when it is rendered. A
+		// resync repeats an object unchanged, so only a new resourceVersion
+		// counts. A tenant can drive these reconciles by editing its
+		// ConfigMap, but no more than it can by editing its Ingress, which
+		// everyProxy watches; an unchanged render writes nothing.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.tenantPageReaders), builder.OnlyMetadata,
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&networkingv1.Ingress{}, everyProxy).
 		Watches(&networkingv1.IngressClass{}, everyProxy).
 		// Backend addresses, and the address of the proxy's own Service.
