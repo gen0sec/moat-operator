@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"reflect"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -205,6 +206,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
+	r.warnRefusedObjects(&proxy, gate)
 	if r.GatewayAPI {
 		// After the routes are written: a status that says programmed is
 		// about what the proxy has been given. While they are held, only
@@ -251,6 +253,20 @@ func (r *SynapseRouteReconciler) recordRoutesCheck(ctx context.Context, proxy *s
 	before := proxy.DeepCopy()
 	proxy.Status.RoutesCheck = want
 	return r.Status().Patch(ctx, proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// warnRefusedObjects tells each object whose change Synapse refused. It says
+// which of the object's hosts, and where the reason is: the check's own text
+// can name other tenants, so it stays on the proxy.
+func (r *SynapseRouteReconciler) warnRefusedObjects(proxy *synapsev1alpha1.SynapseProxy, gate *routesGate) {
+	if r.Recorder == nil || gate == nil {
+		return
+	}
+	for _, b := range gate.Blamed {
+		r.Recorder.Eventf(b.obj, corev1.EventTypeWarning, ReasonRoutesChangeRefused,
+			"Synapse refused a change to the routes of %s, and they are not live. See the %s condition of SynapseProxy %s/%s",
+			strings.Join(b.hosts, ", "), ConditionRoutesValid, proxy.Namespace, proxy.Name)
+	}
 }
 
 // sweepGateways is sweepGatewayStatuses where the Gateway API is served.

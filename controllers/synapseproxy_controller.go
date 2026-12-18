@@ -73,6 +73,9 @@ const (
 	// ReasonRoutesInUseRefused marks a refusal in status.routesCheck as one of
 	// the routes that are live, not of a candidate that was held.
 	ReasonRoutesInUseRefused = "RoutesInUseRefused"
+	// ReasonRoutesChangeRefused is the Warning on an Ingress or HTTPRoute
+	// whose change Synapse refused.
+	ReasonRoutesChangeRefused = "RoutesChangeRefused"
 )
 
 // proxyFieldOwner is the field manager the proxy's objects are applied as.

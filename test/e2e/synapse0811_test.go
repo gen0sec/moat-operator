@@ -196,6 +196,21 @@ func TestSynapse0811RoutesCheckCertificates(t *testing.T) {
 		if reason := c.routed("https", tlsHost, "shop"); reason != "" {
 			t.Errorf("the host that was served is not served after a refused change: %s", reason)
 		}
+		eventually(t, afterASync, "the refused Ingress is warned", func() string {
+			evs, err := c.eventsOn(appsNamespace, "missing", reasonChangeRefused)
+			if err != nil {
+				return err.Error()
+			}
+			if len(evs) == 0 {
+				return "no Warning event " + reasonChangeRefused + " on the Ingress"
+			}
+			return ""
+		})
+		for _, served := range []string{"good", "first"} {
+			if evs, err := c.eventsOn(appsNamespace, served, reasonChangeRefused); err != nil || len(evs) != 0 {
+				t.Errorf("the Ingress %s was not part of the change, and has %d %s events (%v)", served, len(evs), reasonChangeRefused, err)
+			}
+		}
 	})
 }
 
