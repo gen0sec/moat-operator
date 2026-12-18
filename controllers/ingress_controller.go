@@ -681,6 +681,19 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		return false, matched, hosts, fmt.Errorf("read CA: %w", m.caErr)
 	}
 	yaml := renderUpstreamsV2(m)
+	var droppedTenants []*passedTenantSet
+	for r.usesConfigMapOutput() && len(yaml)+m.caBytes+m.pageBytes+m.tenantBytes() > maxRoutesConfigMapBytes {
+		// Tenant sets go before the global pages, the newest first.
+		ts := m.dropNewestTenantSet()
+		if ts == nil {
+			break
+		}
+		droppedTenants = append(droppedTenants, ts)
+		yaml = renderUpstreamsV2(m)
+	}
+	if m.pages != nil && len(droppedTenants) > 0 {
+		r.tenantSetsTooLarge(m, droppedTenants)
+	}
 	pageBytes := m.pageBytes
 	if r.usesConfigMapOutput() && pageBytes > 0 && len(yaml)+m.caBytes+pageBytes > maxRoutesConfigMapBytes {
 		// The pages go before any CA: a page change must not change which
@@ -711,7 +724,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		if r.RoutesGate != nil {
 			files := map[string]string{}
 			maps.Copy(files, m.caFiles)
-			maps.Copy(files, m.pages.fileData())
+			maps.Copy(files, m.pageFiles())
 			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky, CertNames: slices.Clone(ps.certNames), Sources: m})
 			if gateErr != nil {
 				return false, matched, hosts, gateErr
@@ -720,7 +733,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 				return false, matched, hosts, nil
 			}
 		}
-		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pages.fileData())
+		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pageFiles())
 		if err != nil {
 			mRenderErrTotal.Inc()
 			return false, matched, hosts, fmt.Errorf("write configmap %s/%s: %w",

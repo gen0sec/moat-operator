@@ -1450,6 +1450,8 @@ func renderUpstreamsV2(m *renderModel) string {
 			if set := m.pages.set(c.set); set != nil {
 				writeHostResponsePages(&b, "    ", set)
 			}
+		} else if ts := m.tenantSetFor(h); ts != nil && len(ts.Set.Sets) > 0 {
+			writeHostResponsePages(&b, "    ", &ts.Set.Sets[0])
 		}
 		paths := m.hosts[h]
 		pathKeys := make([]string, 0, len(paths))
