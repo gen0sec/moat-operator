@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -293,5 +294,76 @@ func TestRoutesCheck_AHoldDoesNotTakeTheRefusalOfTheRoutesInUseAway(t *testing.T
 	e.reloaded(p)
 	if rc := p.Status.RoutesCheck; rc == nil || !refusesLiveRoutes(rc) {
 		t.Fatalf("the revert dropped the refusal without a check: %+v", rc)
+	}
+}
+
+func (e *proxyEnv) deleteDeployment(p *synapsev1alpha1.SynapseProxy) {
+	e.t.Helper()
+	if err := e.k8s.Delete(e.ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: p.Name}}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// With no Deployment there is nothing to check the routes against, and the
+// refusal of the routes in use is not a result of that: it stays.
+func TestRoutesCheck_ARefusalOfTheRoutesInUseSurvivesAMissingDeployment(t *testing.T) {
+	e, p, _ := refusedLive(t)
+	before := p.Status.RoutesCheck.DeepCopy()
+
+	e.deleteDeployment(p)
+	e.renderRoutes(p)
+	e.reloaded(p)
+
+	if rc := p.Status.RoutesCheck; rc == nil || *rc != *before {
+		t.Fatalf("a missing Deployment took the refusal of the routes in use away: %+v, was %+v", rc, before)
+	}
+	e.reconcile(p)
+	wantCondition(t, p, ConditionRoutesValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
+}
+
+// When the Deployment is back with the inputs that were refused, the refusal
+// is still the verdict and no new check is started.
+func TestRoutesCheck_ARefusalOfTheRoutesInUseIsStillThereWhenTheDeploymentIsBack(t *testing.T) {
+	e, p, seen := refusedLive(t)
+	before := p.Status.RoutesCheck.DeepCopy()
+
+	e.deleteDeployment(p)
+	e.renderRoutes(p)
+	e.reconcile(p) // the proxy controller makes the Deployment again
+	e.renderRoutes(p)
+	e.reloaded(p)
+
+	if rc := p.Status.RoutesCheck; rc == nil || *rc != *before {
+		t.Fatalf("the refusal of the routes in use is gone: %+v, was %+v", rc, before)
+	}
+next:
+	for _, j := range e.routesJobs() {
+		for _, s := range seen {
+			if s.Name == j.Name {
+				continue next
+			}
+		}
+		t.Errorf("a new routes check Job was started: %s", j.Name)
+	}
+	e.reconcile(p)
+	wantCondition(t, p, ConditionRoutesValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
+}
+
+// When the Deployment is back with other inputs, the routes in use are
+// checked again.
+func TestRoutesCheck_TheRoutesInUseAreCheckedAgainWhenTheDeploymentIsBackWithOtherInputs(t *testing.T) {
+	e, p, seen := refusedLive(t)
+
+	e.deleteDeployment(p)
+	e.renderRoutes(p)
+	e.setLevel(p, "trace") // also makes the Deployment again
+	e.renderRoutes(p)
+	e.reloaded(p)
+
+	if rc := p.Status.RoutesCheck; rc == nil || !refusesLiveRoutes(rc) {
+		t.Fatalf("the refusal went without a check: %+v", rc)
+	}
+	if third := e.newRoutesJob(seen...); third.Name == seen[1].Name {
+		t.Fatalf("the routes were not checked again: %s", third.Name)
 	}
 }

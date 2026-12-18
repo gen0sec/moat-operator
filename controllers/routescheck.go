@@ -277,8 +277,10 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 	rc := p.Status.RoutesCheck
 	if same {
 		g.Unchanged = true
-		verdict := rc != nil && rc.Result != "" && !noDeploy
-		if verdict && rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key() {
+		verdict := rc != nil && rc.Result != ""
+		// Without a Deployment there is nothing to check against, so the
+		// verdict stays as it is.
+		if verdict && (noDeploy || rc.Hash == routesCheckInput(p, secretName, "", g.policy, c).Key()) {
 			// A verdict stays while it is about the routes now live.
 			g.Record, g.Status = true, rc.DeepCopy()
 			return false, nil
