@@ -378,6 +378,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		matched++
 		matchedIngs = append(matchedIngs, ing)
 		a := parseAnnotations(ing.Annotations)
+		a.from = ing
 		r.dropStickyWithoutKey(ing, &a)
 		if a.sticky {
 			m.sticky = true
@@ -492,7 +493,9 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 						"Ingress backend on passthrough host %q could not be resolved", host)
 					continue
 				}
-				if !m.addPassthroughHost(host, ptAddr) {
+				if m.addPassthroughHost(host, ptAddr) {
+					m.noteHostSource(host, ing)
+				} else {
 					logger.Info("passthrough host claim ignored (first-writer-wins)",
 						"host", host, "ingress", ing.Namespace+"/"+ing.Name)
 					mRouteConflicts.Inc()
@@ -697,7 +700,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 			files := map[string]string{}
 			maps.Copy(files, m.caFiles)
 			maps.Copy(files, m.pages.fileData())
-			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky, CertNames: slices.Clone(ps.certNames)})
+			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky, CertNames: slices.Clone(ps.certNames), Sources: m})
 			if gateErr != nil {
 				return false, matched, hosts, gateErr
 			}

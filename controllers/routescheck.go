@@ -32,6 +32,10 @@ type routesCandidate struct {
 	// Secret. The check pod gets them as empty files; the routes ConfigMap
 	// never holds them.
 	CertNames []string
+	// Sources say which objects the parts of Upstreams came from. They are
+	// read only to tell the objects of a refused change; hash and data
+	// never read them.
+	Sources routeSources
 }
 
 // certStubPrefix starts the companion keys that stand for certificate files.

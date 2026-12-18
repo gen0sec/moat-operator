@@ -120,6 +120,8 @@ type routeCfg struct {
 	matchExpr string
 	// upstreamTLS is the route's `upstream_tls`; only set on an HTTPS route.
 	upstreamTLS *upstreamTLSCfg
+	// from is the object that brought the route. It is never rendered.
+	from client.Object
 }
 
 // annSettings is the subset parsed from an object's annotations,
@@ -180,6 +182,9 @@ type annSettings struct {
 	// upstreamTLS is what the object says about verifying and naming its
 	// TLS back-ends. It only reaches the file on a route that is HTTPS.
 	upstreamTLS upstreamTLSAnn
+	// from is the object the settings are of, set by the controller that
+	// parsed them. It is never rendered.
+	from client.Object
 }
 
 // upstreamTLSAnn is the parsed upstream-tls-verify, -sni and -ca.
@@ -228,6 +233,9 @@ type renderModel struct {
 	// per-host `certificate:` in upstreams.yaml (synapse SNI
 	// precedence #1: upstreams_cert_map).
 	hostCert map[string]string
+	// hostFrom are the objects that brought what a host has besides its
+	// routes, by host. See noteHostSource.
+	hostFrom map[string][]client.Object
 	// certProjections is the set of Secrets to write into the
 	// certificates dir (keyed by stem, first-writer-wins).
 	certProjections map[string]certProjection
@@ -528,6 +536,7 @@ func (m *renderModel) addCert(host, stem, ns, name string, from client.Object) {
 	if host != "" {
 		if _, ok := m.hostCert[host]; !ok {
 			m.hostCert[host] = stem
+			m.noteHostSource(host, from)
 		}
 	}
 }
@@ -579,6 +588,7 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		redirectStatus:   a.redirectStatus,
 		redirectLocation: a.redirectLocation,
 		upstreamTLS:      a.upstreamTLSCfg(),
+		from:             a.from,
 	}
 	m.hosts[host][path] = rc
 	if a.sticky {
@@ -927,6 +937,7 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		redirectLocation: a.redirectLocation,
 		matchExpr:        pathRegexExpr(regex),
 		upstreamTLS:      a.upstreamTLSCfg(),
+		from:             a.from,
 	}
 	m.hosts[host][key] = rc
 	if a.sticky {
