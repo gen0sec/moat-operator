@@ -206,6 +206,16 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 			}
 			entry = tenantEntry{Hash: ts.Hash}
 		}
+		if entry.Result == tenantPassed && entry.NotRunKey == key && entry.Key != key {
+			at, err := time.Parse(time.RFC3339, entry.NotRunAt)
+			if wait := checkNotRunRetry - s.clock().Sub(at); err == nil && wait > 0 {
+				next[id] = entry
+				s.admit(m, ts, hosts[k], entry)
+				s.want(wait)
+				continue
+			}
+			entry.NotRunKey, entry.NotRunAt = "", ""
+		}
 		if entry.Result != "" && entry.Key == key {
 			next[id] = entry
 			s.admit(m, ts, hosts[k], entry)
@@ -232,10 +242,20 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 			busy = true
 			s.want(checkPendingRetry)
 		case checkNotRun:
-			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: s.clock().UTC().Format(time.RFC3339)}
+			at := s.clock().UTC().Format(time.RFC3339)
+			stays := entry.Result == tenantPassed
+			if stays {
+				entry.NotRunKey, entry.NotRunAt = key, at
+			} else {
+				entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: at}
+			}
 			s.want(checkNotRunRetry)
 			s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked yet; see the events of SynapseProxy %s", id, s.proxy.Name)
-			s.warn(nil, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
+			if stays {
+				s.warn(nil, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked again; the pages that passed before stay in use: %s", id, res.Message)
+			} else {
+				s.warn(nil, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
+			}
 		default:
 			busy = true
 			s.want(checkNotRunRetry)

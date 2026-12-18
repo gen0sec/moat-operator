@@ -48,6 +48,9 @@ type tenantEntry struct {
 	Result string `json:"result,omitempty"`
 	// NotRunAt is when a NotRun result was recorded.
 	NotRunAt string `json:"notRunAt,omitempty"`
+	// NotRunKey is the key of a check that did not run while the entry stays
+	// Passed for an older key. It is internal to the ledger.
+	NotRunKey string `json:"notRunKey,omitempty"`
 }
 
 // tenantLedger maps namespace/name of a tenant ConfigMap to its entry.
