@@ -1028,3 +1028,55 @@ func TestSynapseProxy_ResponsePages(t *testing.T) {
 		})
 	}
 }
+
+func withTenantPages(rc *v1alpha1.ConfigCheckSpec) *v1alpha1.SynapseProxy {
+	p := validProxy()
+	p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{HTML: "block.html"})
+	p.Spec.ResponsePages.AllowTenantConfigMaps = true
+	p.Spec.ConfigCheck = rc
+	return p
+}
+
+func TestSynapseProxy_AcceptsTenantConfigMapsWithRoutesChecked(t *testing.T) {
+	for name, rc := range map[string]*v1alpha1.ConfigCheckSpec{
+		"the default policy": {Routes: true},
+		"IfPossible":         {Routes: true, Policy: v1alpha1.ConfigCheckIfPossible},
+		"Required":           {Routes: true, Policy: v1alpha1.ConfigCheckRequired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustCreate(t, withTenantPages(rc))
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsTenantConfigMapsWithoutARoutesCheck(t *testing.T) {
+	const want = "allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
+	for name, rc := range map[string]*v1alpha1.ConfigCheckSpec{
+		"no configCheck":           nil,
+		"routes unset":             {},
+		"routes false":             {Routes: false, Policy: v1alpha1.ConfigCheckRequired},
+		"policy Off":               {Routes: true, Policy: v1alpha1.ConfigCheckOff},
+		"routes unset, policy Off": {Policy: v1alpha1.ConfigCheckOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := withTenantPages(rc)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted, want it rejected")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), want) {
+				t.Errorf("error does not mention %q:\n%v", want, err)
+			}
+			if strings.Contains(err.Error(), "evaluating rule") {
+				t.Errorf("rejected by a CEL evaluation error, not by the rule:\n%v", err)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_TenantConfigMapsOffNeedsNoRoutesCheck(t *testing.T) {
+	p := withTenantPages(nil)
+	p.Spec.ResponsePages.AllowTenantConfigMaps = false
+	mustCreate(t, p)
+}

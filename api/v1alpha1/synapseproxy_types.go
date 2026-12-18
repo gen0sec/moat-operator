@@ -48,6 +48,7 @@ type SynapseProxyList struct {
 // SynapseProxySpec is the desired state of a SynapseProxy.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.hostNetwork) || !self.hostNetwork || !has(self.service) || !has(self.service.type) || self.service.type == 'ClusterIP'",message="hostNetwork needs a Service of type ClusterIP: the pods are reached on the node's own ports"
+// +kubebuilder:validation:XValidation:rule="!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps) || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck) && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy) || self.configCheck.policy != 'Off'))",message="allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
 type SynapseProxySpec struct {
 	// Image is the Synapse container image, tag or digest included. It has
 	// to be Synapse 0.8.9 or newer: older releases do not read the listeners
@@ -614,6 +615,18 @@ type ResponsePagesSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	Sets []ResponsePageSet `json:"sets,omitempty"`
+
+	// AllowTenantConfigMaps lets a route name a ConfigMap of its own
+	// namespace with the annotation
+	// synapse.gen0sec.com/response-pages-configmap. Its templates are read
+	// from the fixed keys <page>.<html|json|txt> (block, deny, challenge,
+	// challenge_failed, rate_limited, error, request_error), at most 64 KiB
+	// in all. Synapse checks each set in a Job of its own, and a set is used
+	// only once that check has passed, whatever the policy. It needs
+	// spec.configCheck.routes: true and a policy other than Off.
+	//
+	// +optional
+	AllowTenantConfigMaps bool `json:"allowTenantConfigMaps,omitempty"`
 }
 
 // ResponsePageSet is a named set of pages.
