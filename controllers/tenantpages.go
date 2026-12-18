@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +37,7 @@ type tenantSet struct {
 	Namespace, Name, ID string
 	Set                 *responsePageSet
 	Hash                string
+	Created             time.Time
 }
 
 // tenantEntry is what the ledger knows about one tenant ConfigMap: the
@@ -136,7 +138,7 @@ func resolveTenantPages(cm *corev1.ConfigMap) (ts *tenantSet, unknown []string, 
 		sd.Pages = append(sd.Pages, def)
 	}
 	set.Sets = []responsePageSetDef{sd}
-	return &tenantSet{Namespace: cm.Namespace, Name: cm.Name, ID: id, Set: set, Hash: set.Hash()}, unknown, "", ""
+	return &tenantSet{Namespace: cm.Namespace, Name: cm.Name, ID: id, Set: set, Hash: set.Hash(), Created: cm.CreationTimestamp.Time}, unknown, "", ""
 }
 
 // errLedgerTaken says the ledger's name is held by a ConfigMap that is not the

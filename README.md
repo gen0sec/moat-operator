@@ -361,6 +361,20 @@ An Ingress or an HTTPRoute picks a set with the annotation `synapse.gen0sec.com/
 - **Two different picks for one host conflict.** The first one wins, and the other object gets a `HostSettingConflict` event.
 - **A set is served only after the check passed it,** like the global pages. Its files are `page.set.<set>.<page>.<html|json|txt>` in the routes ConfigMap, and they count towards its size limit. An edit of a set's file rolls no pod and leaves `upstreams.yaml` as it was. A removed set loses its files. Synapse reads the per-host reference from `upstreams.yaml`, so it needs 0.8.10, and no host reference is written on a passthrough host.
 
+#### Page sets chosen by a tenant
+
+A tenant MAY bring its own pages. The proxy admin turns it on with `spec.responsePages.allowTenantConfigMaps: true`. It is off by default. It needs `spec.configCheck.routes: true` and a `configCheck.policy` other than `Off`, and the API server refuses the proxy otherwise. The admin pages (`spec.responsePages`) MUST be set too: a tenant set renders only while they are.
+
+An Ingress or an HTTPRoute names a ConfigMap of its own namespace with the annotation `synapse.gen0sec.com/response-pages-configmap: <name>`. The ConfigMap uses the keys of the global pages (`block.html`, `block.json` and so on). It is read as one set and MUST NOT hold more than 64 KiB.
+
+- **Each set is checked first.** Synapse checks the set in a Job of its own, and a set serves only when that check passed. This holds under every `configCheck.policy`. The whole candidate then goes through the routes check like any other change.
+- **A set that is pending or refused leaves its host on the global pages.** The same holds for an edited set, until its new content passed both checks. The route is never refused.
+- **Only the owner of a host picks,** as for the sets above. A pick from another namespace is ignored, with a `Warning` event with the reason `ResponsePagesConfigMapNotOwner`. A name that is not a ConfigMap of the object's namespace gives `ResponsePagesConfigMapRefused`. A proxy that has not turned it on gives `ResponsePagesConfigMapNotAllowed`.
+- **The admin wins.** An object that carries both `response-pages` and `response-pages-configmap` uses the admin set, with a `ResponsePagesConfigMapIgnored` warning. A host that an admin `response-pages` claim holds never takes a tenant set. A tenant set never reaches the host of another tenant.
+- **The files are `page.tenant.<id>.<page>.<html|json|txt>`** in the routes ConfigMap. The `<id>` is the first 16 hex characters of the SHA-256 of `<namespace>/<name>`. They count towards the size limit of that ConfigMap.
+- **When the routes do not fit, the newest tenant set is dropped first.** Newest means the latest `creationTimestamp` of the ConfigMap, and the later `<namespace>/<name>` when two are equal. An edit does not make a set newer. A dropped set gives its objects a `ResponsePagesTenantTooLarge` warning that names no other tenant, and its hosts serve the global pages. Only then are the global pages dropped, as above.
+- **With the switch off nothing changes.** The routes and the ConfigMap are the same as without the feature, and the annotation is ignored with a warning.
+
 ### Gateway API for a `SynapseProxy`
 
 Where the cluster has the Gateway API's CRDs, a proxy serves Gateways as well. A `GatewayClass` names the proxy, as an `IngressClass` does:

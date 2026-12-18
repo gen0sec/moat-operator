@@ -21,6 +21,8 @@ import (
 type tenantClaim struct {
 	cm   types.NamespacedName
 	from string
+	// obj is the Ingress or HTTPRoute that carries the annotation.
+	obj client.Object
 }
 
 // passedTenantSet is a tenant ConfigMap whose pages passed their check, and
@@ -29,6 +31,9 @@ type passedTenantSet struct {
 	Namespace, Name, ID string
 	Hosts               []string
 	Set                 *responsePageSet
+	// Created is the creation time of the ConfigMap; the newest set is
+	// dropped first when the routes ConfigMap is full.
+	Created time.Time
 }
 
 // tenantStep admits the tenant ConfigMaps the hosts of a render chose. Each
@@ -259,7 +264,7 @@ func (s *tenantStep) admit(m *renderModel, ts *tenantSet, hosts []string, e tena
 	if e.Result != tenantPassed || e.Hash != ts.Hash {
 		return
 	}
-	m.tenantPassed = append(m.tenantPassed, passedTenantSet{Namespace: ts.Namespace, Name: ts.Name, ID: ts.ID, Hosts: hosts, Set: ts.Set})
+	m.tenantPassed = append(m.tenantPassed, passedTenantSet{Namespace: ts.Namespace, Name: ts.Name, ID: ts.ID, Hosts: hosts, Set: ts.Set, Created: ts.Created})
 }
 
 func ledgerEqual(a, b tenantLedger) bool {

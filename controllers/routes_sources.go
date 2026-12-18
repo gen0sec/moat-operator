@@ -47,6 +47,11 @@ func (m *renderModel) routeFrom(host, path string) client.Object {
 
 func (m *renderModel) hostSources(host string) []client.Object {
 	out := append([]client.Object(nil), m.hostFrom[host]...)
+	if m.tenantSetFor(host) != nil {
+		if c := m.hostTenantPages[host]; c.obj != nil {
+			out = append(out, c.obj)
+		}
+	}
 	if c, ok := m.hostHSTS[host]; ok && c.obj != nil {
 		key := ownerKey(c.obj)
 		dup := false

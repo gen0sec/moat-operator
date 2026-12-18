@@ -395,7 +395,7 @@ func (r *IngressReconciler) claimTenantPages(m *renderModel, obj client.Object, 
 		refuse("ResponsePagesConfigMapNotOwner", "does not apply: host belongs to namespace "+owner+", which had it first")
 		return
 	}
-	claim := tenantClaim{cm: types.NamespacedName{Namespace: obj.GetNamespace(), Name: a.tenantPages}, from: from}
+	claim := tenantClaim{cm: types.NamespacedName{Namespace: obj.GetNamespace(), Name: a.tenantPages}, from: from, obj: obj}
 	if have, ok := m.hostTenantPages[host]; ok {
 		if have.cm == claim.cm {
 			return
