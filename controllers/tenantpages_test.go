@@ -105,7 +105,7 @@ func TestTenantLedger_RoundTrips(t *testing.T) {
 	}
 	want := tenantLedger{
 		"shop/pages": {Hash: "h1", Key: "k1", Result: "Passed"},
-		"shop/other": {Hash: "h2", Key: "k2", Result: "Failed", Message: "error: bad"},
+		"shop/other": {Hash: "h2", Key: "k2", Result: "NotRun", NotRunAt: "2026-01-02T03:04:05Z"},
 		"shop/new":   {Hash: "h3"},
 	}
 	if err := writeTenantLedger(e.ctx, e.k8s, p, want); err != nil {

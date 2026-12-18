@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -99,6 +100,12 @@ func (e *proxyEnv) ledger(p *synapsev1alpha1.SynapseProxy) tenantLedger {
 // ConfigMap named after it: "host=configmap".
 func (e *proxyEnv) tenantRun(p *synapsev1alpha1.SynapseProxy, claims ...string) (*tenantStep, *renderModel) {
 	e.t.Helper()
+	return e.tenantRunWith(p, e.routes.Recorder, nil, claims...)
+}
+
+// tenantRunWith is tenantRun with its own recorder and clock.
+func (e *proxyEnv) tenantRunWith(p *synapsev1alpha1.SynapseProxy, rec record.EventRecorder, now func() time.Time, claims ...string) (*tenantStep, *renderModel) {
+	e.t.Helper()
 	m := newRenderModel()
 	m.hostTenantPages = map[string]tenantClaim{}
 	for _, c := range claims {
@@ -106,7 +113,7 @@ func (e *proxyEnv) tenantRun(p *synapsev1alpha1.SynapseProxy, claims ...string) 
 		m.hosts[host] = map[string]*routeCfg{}
 		m.hostTenantPages[host] = tenantClaim{cm: types.NamespacedName{Namespace: e.ns, Name: cm}, from: e.ns + "/" + host}
 	}
-	s := &tenantStep{client: e.k8s, reader: e.k8s, checker: e.routes.Checker, recorder: e.routes.Recorder, proxy: p}
+	s := &tenantStep{client: e.k8s, reader: e.k8s, checker: e.routes.Checker, recorder: rec, proxy: p, now: now}
 	if err := s.Run(e.ctx, m); err != nil {
 		e.t.Fatalf("tenant step: %v", err)
 	}
@@ -147,7 +154,7 @@ func TestTenantStep_ABadTemplateFailsOnlyThatTenant(t *testing.T) {
 	_, m := e.tenantRun(p, claims...)
 
 	l := e.ledger(p)
-	if got := l[e.ns+"/aaa-bad"]; got.Result != "Failed" || !strings.Contains(got.Message, "bad template") {
+	if got := l[e.ns+"/aaa-bad"]; got.Result != "Failed" || got.Key == "" {
 		t.Errorf("aaa-bad is %+v", got)
 	}
 	if got := l[e.ns+"/bbb-good"]; got.Result != "Passed" || got.Key == "" || got.Hash == "" {
@@ -169,8 +176,98 @@ func TestTenantStep_ABadTemplateFailsOnlyThatTenant(t *testing.T) {
 			fails = append(fails, ev)
 		}
 	}
-	if len(fails) != 1 || !strings.Contains(fails[0], e.ns+"/aaa-bad") || strings.Contains(fails[0], "bbb-good") {
-		t.Errorf("failure Warnings = %v, want one, on aaa-bad", fails)
+	if len(fails) != 2 {
+		t.Fatalf("failure Warnings = %v, want one on aaa-bad and one on the proxy", fails)
+	}
+	for _, f := range fails {
+		if strings.Contains(f, "bbb-good") {
+			t.Errorf("a failure Warning names the good set: %s", f)
+		}
+	}
+}
+
+const checkMarker = "MARKER-admin-config-detail"
+
+func TestTenantStep_CheckOutputStaysOffTenantObjects(t *testing.T) {
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("bad", page("<p>x</p>"))
+	claims := []string{"a.example.com=bad"}
+	events := &objEvents{}
+
+	e.tenantRunWith(p, events, nil, claims...)
+	job := e.onlyTenantJob()
+	e.tenantRunWith(p, events, nil, claims...)
+	e.ran(job, 1, "error: "+checkMarker+"\n")
+	e.tenantRunWith(p, events, nil, claims...)
+
+	failed := events.reason("CheckConfigFailed")
+	var onCM, onProxy []string
+	for _, ev := range failed {
+		switch {
+		case strings.HasPrefix(ev, e.ns+"/bad "):
+			onCM = append(onCM, ev)
+		case strings.HasPrefix(ev, p.Namespace+"/"+p.Name+" "):
+			onProxy = append(onProxy, ev)
+		}
+	}
+	if len(onCM) != 1 || strings.Contains(onCM[0], checkMarker) {
+		t.Errorf("events on the tenant ConfigMap = %v, want one without the check output", onCM)
+	}
+	if len(onProxy) != 1 || !strings.Contains(onProxy[0], checkMarker) {
+		t.Errorf("events on the proxy = %v, want one with the check output", onProxy)
+	}
+	var ledger corev1.ConfigMap
+	if !e.get(proxyTenantPagesName(p).Name, &ledger) {
+		t.Fatal("no ledger")
+	}
+	for k, v := range ledger.Data {
+		if strings.Contains(v, checkMarker) {
+			t.Errorf("the ledger key %s holds the check output: %s", k, v)
+		}
+	}
+	if got := ledgerResult(e.ledger(p), e.ns+"/bad"); got != "Failed" {
+		t.Errorf("the verdict is %q", got)
+	}
+}
+
+func TestTenantStep_ASetThatDoesNotRunDoesNotBlockTheOthers(t *testing.T) {
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("aaa-crash", page("<p>a</p>"))
+	e.tenantCM("zzz-fresh", page("<p>z</p>"))
+	claims := []string{"a.example.com=aaa-crash", "z.example.com=zzz-fresh"}
+	t0 := time.Now()
+	var off time.Duration
+	now := func() time.Time { return t0.Add(off) }
+	e.routes.Checker.(*jobChecker).Now = now
+	run := func(d time.Duration) *renderModel {
+		off = d
+		_, m := e.tenantRunWith(p, e.routes.Recorder, now, claims...)
+		return m
+	}
+
+	crash := e.tenantCheck(p, claims...)
+	e.ran(crash, 2, "")
+	run(0)
+	fresh := e.onlyTenantJob()
+	if fresh.Name == crash.Name {
+		t.Fatalf("the set that did not run still holds the Job slot: %s", fresh.Name)
+	}
+	run(10 * time.Second)
+	run(20 * time.Second)
+	if got := e.onlyTenantJob(); got.Name != fresh.Name {
+		t.Fatalf("the set that did not run took the Job slot back: %s", got.Name)
+	}
+	e.ran(fresh, 0, "")
+	m := run(30 * time.Second)
+	if got := passedNames(m); len(got) != 1 || got[0] != "zzz-fresh" {
+		t.Fatalf("passed sets = %v, want only zzz-fresh", got)
+	}
+
+	run(checkNotRunRetry + time.Minute)
+	if got := e.onlyTenantJob(); got.Name == fresh.Name {
+		t.Errorf("the set that did not run was not tried again after %s", checkNotRunRetry)
 	}
 }
 

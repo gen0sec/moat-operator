@@ -46,11 +46,21 @@ type tenantStep struct {
 
 	inputs     *tenantInputs
 	inputsDone bool
+
+	// now is the clock; nil means time.Now.
+	now func() time.Time
 }
 
 // tenantInputs is what a tenant check runs against: the proxy's config.
 type tenantInputs struct {
 	secretName, apiKey string
+}
+
+func (s *tenantStep) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func (s *tenantStep) want(d time.Duration) {
@@ -116,7 +126,9 @@ func (s *tenantStep) checkInput(ts *tenantSet, in *tenantInputs) checkInput {
 
 // Run reads the claims of m, checks the sets that need it and sets
 // m.tenantPassed. A Failed verdict is kept in the ledger, because the Job that
-// gave it is soon deleted.
+// gave it is soon deleted. A set that could not be checked is kept as NotRun
+// and left alone for checkNotRunRetry, so that only a running check holds the
+// one-Job slot.
 func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 	s.Requeue = 0
 	m.tenantPassed = nil
@@ -180,6 +192,15 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 		}
 		ci := s.checkInput(ts, in)
 		key := ci.Key()
+		if entry.Result == tenantNotRun && entry.Key == key {
+			at, err := time.Parse(time.RFC3339, entry.NotRunAt)
+			if wait := checkNotRunRetry - s.clock().Sub(at); err == nil && wait > 0 {
+				next[id] = entry
+				s.want(wait)
+				continue
+			}
+			entry = tenantEntry{Hash: ts.Hash}
+		}
 		if entry.Result != "" && entry.Key == key {
 			next[id] = entry
 			s.admit(m, ts, hosts[k], entry)
@@ -199,17 +220,19 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 		case checkPassed:
 			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantPassed}
 		case checkFailed:
-			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantFailed, Message: res.Message}
-			s.warn(&cm, ReasonCheckConfigFailed, "the pages of ConfigMap %s were refused: %s", id, res.Message)
+			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantFailed}
+			s.warn(&cm, ReasonCheckConfigFailed, "the pages of ConfigMap %s were refused by the configuration check; see the events of SynapseProxy %s", id, s.proxy.Name)
+			s.warn(nil, ReasonCheckConfigFailed, "the pages of ConfigMap %s were refused: %s", id, res.Message)
 		case checkPending:
 			busy = true
 			s.want(checkPendingRetry)
+		case checkNotRun:
+			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: s.clock().UTC().Format(time.RFC3339)}
+			s.want(checkNotRunRetry)
+			s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
 		default:
 			busy = true
 			s.want(checkNotRunRetry)
-			if res.State == checkNotRun {
-				s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
-			}
 		}
 		next[id] = entry
 		s.admit(m, ts, hosts[k], entry)

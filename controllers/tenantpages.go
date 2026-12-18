@@ -27,6 +27,7 @@ const tenantPagesLimit = 64 << 10
 const (
 	tenantPassed = "Passed"
 	tenantFailed = "Failed"
+	tenantNotRun = "NotRun"
 )
 
 // tenantSet is the pages of one tenant ConfigMap, as a single named set whose
@@ -40,10 +41,11 @@ type tenantSet struct {
 // tenantEntry is what the ledger knows about one tenant ConfigMap: the
 // content (Hash) and the inputs (Key) of the check that gave Result.
 type tenantEntry struct {
-	Hash    string `json:"hash"`
-	Key     string `json:"key,omitempty"`
-	Result  string `json:"result,omitempty"`
-	Message string `json:"message,omitempty"`
+	Hash   string `json:"hash"`
+	Key    string `json:"key,omitempty"`
+	Result string `json:"result,omitempty"`
+	// NotRunAt is when a NotRun result was recorded.
+	NotRunAt string `json:"notRunAt,omitempty"`
 }
 
 // tenantLedger maps namespace/name of a tenant ConfigMap to its entry.
