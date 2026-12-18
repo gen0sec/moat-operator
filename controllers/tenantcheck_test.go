@@ -432,6 +432,98 @@ func TestTenantStep_ANewImageChecksPassedSetsInTheBackgroundAndKeepsThemUntilOne
 	}
 }
 
+// passedThenNotRun leaves a set that passed under the old image and whose
+// re-check under a new image did not run.
+func (e *proxyEnv) passedThenNotRun(p *synapsev1alpha1.SynapseProxy, claims []string, now func() time.Time) {
+	e.t.Helper()
+	e.ran(e.tenantCheck(p, claims...), 0, "")
+	e.tenantRun(p, claims...)
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+	e.tenantRunWith(p, e.routes.Recorder, now, claims...)
+	e.ran(e.onlyTenantJob(), 2, "")
+}
+
+func TestTenantStep_APassedSetStaysInUseWhenItsNewCheckDoesNotRun(t *testing.T) {
+	e := newProxyEnv(t)
+	p, rec := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claims := []string{"a.example.com=tenant"}
+	t0 := time.Now()
+	off := time.Duration(0)
+	now := func() time.Time { return t0.Add(off) }
+	e.routes.Checker.(*jobChecker).Now = now
+	e.passedThenNotRun(p, claims, now)
+	job := e.onlyTenantJob()
+
+	s, m := e.tenantRunWith(p, rec, now, claims...)
+	if len(m.tenantPassed) != 1 {
+		t.Fatal("the set went out of use because its new check did not run")
+	}
+	if s.Requeue <= 0 {
+		t.Error("no retry is scheduled")
+	}
+	if got := e.ledger(p)[e.ns+"/tenant"].Result; got != "Passed" {
+		t.Errorf("the verdict is %q, want Passed kept", got)
+	}
+	off = time.Minute
+	s, m = e.tenantRunWith(p, rec, now, claims...)
+	if len(m.tenantPassed) != 1 {
+		t.Error("the set went out of use during the backoff")
+	}
+	if got := e.onlyTenantJob(); got.UID != job.UID {
+		t.Error("the check was started again inside the backoff")
+	}
+	if s.Requeue <= 0 || s.Requeue >= checkNotRunRetry {
+		t.Errorf("requeue %s is not the rest of the backoff", s.Requeue)
+	}
+
+	off = checkNotRunRetry + time.Minute
+	_, m = e.tenantRunWith(p, rec, now, claims...)
+	if len(m.tenantPassed) != 1 {
+		t.Error("the set went out of use when its retry came due")
+	}
+	if got := e.onlyTenantJob(); got.UID == job.UID {
+		t.Error("the check was not tried again after the backoff")
+	}
+}
+
+func TestTenantStep_APassedSetWithChangedPagesIsNotUsedWhenItsCheckDoesNotRun(t *testing.T) {
+	e := newProxyEnv(t)
+	p, rec := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claims := []string{"a.example.com=tenant"}
+	now := time.Now
+	e.ran(e.tenantCheck(p, claims...), 0, "")
+	e.tenantRun(p, claims...)
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+	e.setTenantCM("tenant", page("<p>two</p>"))
+	e.tenantRunWith(p, rec, now, claims...)
+	e.ran(e.onlyTenantJob(), 2, "")
+
+	_, m := e.tenantRunWith(p, rec, now, claims...)
+	if len(m.tenantPassed) != 0 {
+		t.Errorf("pages that never passed are in use: %v", passedNames(m))
+	}
+	if got := e.ledger(p)[e.ns+"/tenant"].Result; got == "Passed" {
+		t.Error("the old verdict was kept for other pages")
+	}
+}
+
+func TestTenantStep_ASetThatNeverPassedIsNotUsedWhenItsCheckDoesNotRun(t *testing.T) {
+	e := newProxyEnv(t)
+	p, rec := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claims := []string{"a.example.com=tenant"}
+	e.ran(e.tenantCheck(p, claims...), 2, "")
+	_, m := e.tenantRunWith(p, rec, time.Now, claims...)
+	if len(m.tenantPassed) != 0 {
+		t.Errorf("a set that never passed is in use: %v", passedNames(m))
+	}
+	if got := e.ledger(p)[e.ns+"/tenant"].Result; got != "NotRun" {
+		t.Errorf("the verdict is %q, want NotRun", got)
+	}
+}
+
 func TestTenantStep_OnlyOneJobRunsAtATime(t *testing.T) {
 	e := newProxyEnv(t)
 	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
