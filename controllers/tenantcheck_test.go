@@ -487,6 +487,86 @@ func TestTenantStep_APassedSetStaysInUseWhenItsNewCheckDoesNotRun(t *testing.T) 
 	}
 }
 
+func TestTenantStep_TheNotRunEventSaysWhetherThePagesStayInUse(t *testing.T) {
+	proxyEvent := func(e *proxyEnv, p *synapsev1alpha1.SynapseProxy, ev *objEvents) string {
+		var out []string
+		for _, got := range ev.reason(ReasonCheckConfigNotRun) {
+			if strings.HasPrefix(got, p.Namespace+"/"+p.Name+" ") {
+				out = append(out, got)
+			}
+		}
+		if len(out) != 1 {
+			t.Fatalf("events on the proxy = %v, want one", out)
+		}
+		return out[0]
+	}
+	run := func(e *proxyEnv, p *synapsev1alpha1.SynapseProxy, ev *objEvents) {
+		m := newRenderModel()
+		m.hosts["a.example.com"] = map[string]*routeCfg{}
+		m.hostTenantPages = map[string]tenantClaim{"a.example.com": {cm: types.NamespacedName{Namespace: e.ns, Name: "tenant"}, from: e.ns + "/a"}}
+		s := &tenantStep{client: e.k8s, reader: e.k8s, recorder: ev, proxy: p,
+			checker: stubChecker{checkResult{State: checkNotRun, Message: "the check Job failed"}}}
+		if err := s.Run(e.ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	ev := &objEvents{}
+	run(e, p, ev)
+	if got := proxyEvent(e, p, ev); !strings.Contains(got, "could not be checked and are not used") {
+		t.Errorf("never passed: %q", got)
+	}
+
+	e = newProxyEnv(t)
+	p, _ = e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claims := []string{"a.example.com=tenant"}
+	e.ran(e.tenantCheck(p, claims...), 0, "")
+	e.tenantRun(p, claims...)
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+	ev = &objEvents{}
+	run(e, p, ev)
+	got := proxyEvent(e, p, ev)
+	if !strings.Contains(got, "could not be checked again; the pages that passed before stay in use") || strings.Contains(got, "are not used") {
+		t.Errorf("passed before: %q", got)
+	}
+}
+
+func TestTenantStep_APassedSetKeptThroughNotRunIsDroppedWhenItsRetryFails(t *testing.T) {
+	e := newProxyEnv(t)
+	p, rec := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("tenant", page("<p>one</p>"))
+	claims := []string{"a.example.com=tenant"}
+	t0 := time.Now()
+	off := time.Duration(0)
+	now := func() time.Time { return t0.Add(off) }
+	e.routes.Checker.(*jobChecker).Now = now
+	e.passedThenNotRun(p, claims, now)
+	if _, m := e.tenantRunWith(p, rec, now, claims...); len(m.tenantPassed) != 1 {
+		t.Fatal("the set went out of use before its retry")
+	}
+
+	old := e.onlyTenantJob()
+	if err := e.k8s.Delete(e.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name + "-pod"}}); err != nil {
+		t.Fatal(err)
+	}
+	off = checkNotRunRetry + time.Minute
+	e.tenantRunWith(p, rec, now, claims...)
+	off = 0
+	e.tenantRunWith(p, rec, now, claims...)
+	e.ran(e.onlyTenantJob(), 1, "error: new image refuses it\n")
+	_, m := e.tenantRunWith(p, rec, now, claims...)
+	if len(m.tenantPassed) != 0 {
+		t.Error("the set stayed in use after its check failed")
+	}
+	if got := e.ledger(p)[e.ns+"/tenant"].Result; got != "Failed" {
+		t.Errorf("the verdict is %q, want Failed", got)
+	}
+}
+
 func TestTenantStep_APassedSetWithChangedPagesIsNotUsedWhenItsCheckDoesNotRun(t *testing.T) {
 	e := newProxyEnv(t)
 	p, rec := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
