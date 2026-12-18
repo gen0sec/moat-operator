@@ -1,7 +1,13 @@
 package controllers
 
 import (
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 // routeSources says which objects a part of the routes file came from. It
@@ -52,4 +58,87 @@ func (m *renderModel) hostSources(host string) []client.Object {
 		}
 	}
 	return out
+}
+
+// routePart is a route of the file, by host and path key.
+type routePart struct{ host, path string }
+
+// changedParts is what a routes file has that another does not. A part that
+// is only in the live file (a removed route or host) is not listed: nothing
+// of the candidate brought it.
+type changedParts struct {
+	// routes are the routes that are new or differ, by host and path key.
+	routes []routePart
+	// hosts are the hosts whose own keys, besides their paths, are new or
+	// differ.
+	hosts []string
+	// proxyWide says a key outside hosts differs. No object brought it.
+	proxyWide bool
+}
+
+// changedRouteParts compares the live routes file with a candidate. An error
+// says one of them cannot be read, and so that nothing can be told.
+func changedRouteParts(live, want string) (changedParts, error) {
+	var out changedParts
+	l, err := parseRoutesFile(live)
+	if err != nil {
+		return out, fmt.Errorf("live routes: %w", err)
+	}
+	w, err := parseRoutesFile(want)
+	if err != nil {
+		return out, fmt.Errorf("candidate routes: %w", err)
+	}
+	for k, v := range w {
+		if k != "hosts" && !reflect.DeepEqual(v, l[k]) {
+			out.proxyWide = true
+		}
+	}
+	for k := range l {
+		if _, ok := w[k]; !ok && k != "hosts" {
+			out.proxyWide = true
+		}
+	}
+	lh, wh := asMap(l["hosts"]), asMap(w["hosts"])
+	for _, host := range sortedAnyKeys(wh) {
+		wHost, lHost := asMap(wh[host]), asMap(lh[host])
+		_, hostThere := lh[host]
+		hostChanged := !hostThere
+		for k, v := range wHost {
+			if k != "paths" && !reflect.DeepEqual(v, lHost[k]) {
+				hostChanged = true
+			}
+		}
+		for k := range lHost {
+			if _, ok := wHost[k]; !ok && k != "paths" {
+				hostChanged = true
+			}
+		}
+		if hostChanged {
+			out.hosts = append(out.hosts, host)
+		}
+		wp, lp := asMap(wHost["paths"]), asMap(lHost["paths"])
+		for _, path := range sortedAnyKeys(wp) {
+			if old, ok := lp[path]; !ok || !reflect.DeepEqual(old, wp[path]) {
+				out.routes = append(out.routes, routePart{host, path})
+			}
+		}
+	}
+	return out, nil
+}
+
+func parseRoutesFile(s string) (map[string]any, error) {
+	var m map[string]any
+	if err := yaml.Unmarshal([]byte(s), &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func sortedAnyKeys(m map[string]any) []string {
+	return slices.Sorted(maps.Keys(m))
 }
