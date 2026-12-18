@@ -60,6 +60,8 @@ make e2e E2E_SYNAPSE_IMAGE=ghcr.io/gen0sec/synapse:<version>
 
 runs a `SynapseProxy` end to end: it starts a k3s cluster in a container, installs the operator built from the working tree, and sends requests through the cluster's load balancer to the Synapse pods the operator creates. It needs Docker, `kubectl`, and a Synapse image, 0.8.11 or newer, that the local Docker has or can pull. The cluster gets a kubeconfig of its own; the one `kubectl` uses by default is not touched. See [`test/e2e`](test/e2e/).
 
+`E2E_TIMEOUT` sets the timeout of the whole suite, which takes about 46 minutes (default `55m`). `E2E_RUN` runs only the tests whose names match, and `E2E_KEEP=1` leaves the cluster running afterwards.
+
 ### Container
 
 ```bash
