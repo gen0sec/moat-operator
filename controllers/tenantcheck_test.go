@@ -201,7 +201,17 @@ func TestTenantStep_CheckOutputStaysOffTenantObjects(t *testing.T) {
 	e.ran(job, 1, "error: "+checkMarker+"\n")
 	e.tenantRunWith(p, events, nil, claims...)
 
-	failed := events.reason("CheckConfigFailed")
+	markerOnlyOnProxy(t, e, p, events, "CheckConfigFailed")
+	if got := ledgerResult(e.ledger(p), e.ns+"/bad"); got != "Failed" {
+		t.Errorf("the verdict is %q", got)
+	}
+}
+
+// markerOnlyOnProxy asserts that the events of reason carry checkMarker on
+// the proxy and on no tenant object, and that the ledger holds none of it.
+func markerOnlyOnProxy(t *testing.T, e *proxyEnv, p *synapsev1alpha1.SynapseProxy, events *objEvents, reason string) {
+	t.Helper()
+	failed := events.reason(reason)
 	var onCM, onProxy []string
 	for _, ev := range failed {
 		switch {
@@ -226,10 +236,27 @@ func TestTenantStep_CheckOutputStaysOffTenantObjects(t *testing.T) {
 			t.Errorf("the ledger key %s holds the check output: %s", k, v)
 		}
 	}
-	if got := ledgerResult(e.ledger(p), e.ns+"/bad"); got != "Failed" {
-		t.Errorf("the verdict is %q", got)
-	}
 }
+
+func TestTenantStep_NotRunOutputStaysOffTenantObjects(t *testing.T) {
+	e := newProxyEnv(t)
+	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+	e.tenantCM("bad", page("<p>x</p>"))
+	events := &objEvents{}
+	m := newRenderModel()
+	m.hosts["a.example.com"] = map[string]*routeCfg{}
+	m.hostTenantPages = map[string]tenantClaim{"a.example.com": {cm: types.NamespacedName{Namespace: e.ns, Name: "bad"}, from: e.ns + "/a"}}
+	s := &tenantStep{client: e.k8s, reader: e.k8s, recorder: events, proxy: p,
+		checker: stubChecker{checkResult{State: checkNotRun, Message: "the check Job failed: " + checkMarker}}}
+	if err := s.Run(e.ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	markerOnlyOnProxy(t, e, p, events, "CheckConfigNotRun")
+}
+
+type stubChecker struct{ res checkResult }
+
+func (c stubChecker) Check(context.Context, checkInput) (checkResult, error) { return c.res, nil }
 
 func TestTenantStep_ASetThatDoesNotRunDoesNotBlockTheOthers(t *testing.T) {
 	e := newProxyEnv(t)

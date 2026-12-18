@@ -229,7 +229,8 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 		case checkNotRun:
 			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: s.clock().UTC().Format(time.RFC3339)}
 			s.want(checkNotRunRetry)
-			s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
+			s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked yet; see the events of SynapseProxy %s", id, s.proxy.Name)
+			s.warn(nil, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked and are not used: %s", id, res.Message)
 		default:
 			busy = true
 			s.want(checkNotRunRetry)
