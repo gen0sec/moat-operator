@@ -362,7 +362,22 @@ func holdingRoutesJob(e *proxyEnv, p *synapsev1alpha1.SynapseProxy, file, want s
 	return batchv1.Job{}
 }
 
-func TestTenantRender_AnEditedSetRendersOnlyAfterItsCheckAndTheRoutesCheckPass(t *testing.T) {
+// noRoutesJobHolds fails when some routes check holds a candidate with a
+// file named file whose content is want, or any content when want is empty.
+func noRoutesJobHolds(e *proxyEnv, file, want, why string) {
+	e.t.Helper()
+	for _, j := range e.routesJobs() {
+		var c corev1.ConfigMap
+		if !e.get(j.Name, &c) {
+			continue
+		}
+		if got, ok := c.Data[file]; ok && (want == "" || got == want) {
+			e.t.Fatalf("a routes check holds %q for %s %s", got, file, why)
+		}
+	}
+}
+
+func TestTenantRender_AnEditedSetRendersOnlyAfterItsCheckAndTheRoutesCheckPassItsCheckAndTheRoutesCheckPass(t *testing.T) {
 	e := newProxyEnv(t)
 	p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
 	e.tenantCM("tenant", page("<p>one</p>"))
@@ -380,6 +395,7 @@ func TestTenantRender_AnEditedSetRendersOnlyAfterItsCheckAndTheRoutesCheckPass(t
 	if anyValueHas(e.liveRoutesData(p), "<p>two</p>") {
 		t.Fatalf("edited content is served before its check passed")
 	}
+	noRoutesJobHolds(e, file, "<p>two</p>", "while the check of the edit is pending")
 
 	for _, j := range e.tenantJobs() {
 		if !done[j.Name] {
@@ -406,10 +422,11 @@ func TestTenantRender_TheWholeCandidateGoesThroughTheRoutesCheck(t *testing.T) {
 	claimRoute(e, p, "a.example.com", map[string]string{tenantAnnotation: "tenant"})
 	e.renderRoutes(p)
 	e.renderRoutes(p)
+	file := tenantFile(e.ns, "tenant", "block.html")
+	noRoutesJobHolds(e, file, "", "while its tenant check is pending")
 	for _, j := range e.tenantJobs() {
 		e.ran(j, 0, "")
 	}
-	file := tenantFile(e.ns, "tenant", "block.html")
 	job := holdingRoutesJob(e, p, file, "<p>one</p>", map[string]bool{})
 	var c corev1.ConfigMap
 	if !e.get(job.Name, &c) || !strings.Contains(c.Data[UpstreamsKey], file) {
