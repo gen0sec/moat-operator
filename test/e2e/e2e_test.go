@@ -300,6 +300,8 @@ type answer struct {
 	header http.Header
 	// served is the certificate the server presented, over TLS.
 	served []byte
+	// body is the response's body, at most 64 KiB of it.
+	body string
 }
 
 // get sends one request for host through the load balancer, on a connection
@@ -343,8 +345,9 @@ func (c *cluster) requestWith(method, scheme, host, path string, headers http.He
 		return answer{}, err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_, _ = io.Copy(io.Discard, resp.Body)
-	a := answer{status: resp.StatusCode, backend: resp.Header.Get("X-Backend"), header: resp.Header}
+	a := answer{status: resp.StatusCode, backend: resp.Header.Get("X-Backend"), header: resp.Header, body: string(body)}
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		a.served = resp.TLS.PeerCertificates[0].Raw
 	}
