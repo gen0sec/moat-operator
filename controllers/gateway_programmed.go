@@ -29,6 +29,9 @@ func (r *IngressReconciler) settleProgrammed(ctx context.Context, m *renderModel
 		if p == nil || len(p.routes) == 0 {
 			continue
 		}
+		for _, pr := range p.routes {
+			pr.rc.from = rt
+		}
 		a := p.ann
 		r.reportHSTS(rt, a)
 		r.resolveUpstreamCA(ctx, m, rt, &a)

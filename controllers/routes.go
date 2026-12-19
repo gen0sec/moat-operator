@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"regexp/syntax"
@@ -37,6 +38,8 @@ import (
 //   read-timeout         uint(sec)   -> read_timeout
 //   write-timeout        uint(sec)   -> write_timeout
 //   idle-timeout         uint(sec)   -> idle_timeout
+//   passive-health-max-connect-failures int (>=0) -> passive_health.max_connect_failures
+//   passive-health-ejection-seconds     int (1..86400) -> passive_health.ejection_secs
 //   healthcheck          bool        -> healthcheck
 //   disable-access-log   bool        -> disable_access_log
 //   request-headers      csv         -> request_headers[]
@@ -91,6 +94,9 @@ type routeCfg struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
+	// passiveHealth is the route's own `passive_health`; a nil knob is left to
+	// the level above.
+	passiveHealth passiveHealth
 	// forwardedFor and circuitBreaker are the route's switches. Synapse's
 	// default is on; only false is written.
 	forwardedFor   *bool
@@ -114,6 +120,8 @@ type routeCfg struct {
 	matchExpr string
 	// upstreamTLS is the route's `upstream_tls`; only set on an HTTPS route.
 	upstreamTLS *upstreamTLSCfg
+	// from is the object that brought the route. It is never rendered.
+	from client.Object
 }
 
 // annSettings is the subset parsed from an object's annotations,
@@ -129,6 +137,11 @@ type annSettings struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
+	// passiveHealth is what the passive-health annotations say.
+	// passiveHealthRefused lists each value that cannot be read, as
+	// `key: "value"`.
+	passiveHealth        passiveHealth
+	passiveHealthRefused []string
 	// forwardedFor and circuitBreaker are what forwarded-for and
 	// circuit-breaker say. routeSwitchRefused lists each value that is
 	// neither true nor false, as `key: "value"`.
@@ -162,6 +175,9 @@ type annSettings struct {
 	// pageSet is the response page set the object chooses for its hosts, ""
 	// for none.
 	pageSet string
+	// tenantPages is the ConfigMap, in the object's namespace, that holds the
+	// response pages the object chooses for its hosts, "" for none.
+	tenantPages string
 	// useRegex mirrors nginx `nginx.ingress.kubernetes.io/use-regex: "true"`:
 	// the Ingress's paths are POSIX regexes, rendered as synapse `match_expr`
 	// regex routes rather than longest-prefix paths.
@@ -169,6 +185,9 @@ type annSettings struct {
 	// upstreamTLS is what the object says about verifying and naming its
 	// TLS back-ends. It only reaches the file on a route that is HTTPS.
 	upstreamTLS upstreamTLSAnn
+	// from is the object the settings are of, set by the controller that
+	// parsed them. It is never rendered.
+	from client.Object
 }
 
 // upstreamTLSAnn is the parsed upstream-tls-verify, -sni and -ca.
@@ -217,16 +236,24 @@ type renderModel struct {
 	// per-host `certificate:` in upstreams.yaml (synapse SNI
 	// precedence #1: upstreams_cert_map).
 	hostCert map[string]string
+	// hostFrom are the objects that brought what a host has besides its
+	// routes, by host. See noteHostSource.
+	hostFrom map[string][]client.Object
 	// certProjections is the set of Secrets to write into the
 	// certificates dir (keyed by stem, first-writer-wins).
 	certProjections map[string]certProjection
+	// certNames are the sorted keys projectCertsToSecret stored in the
+	// certificates Secret, once it has run.
+	certNames []string
 	// passthroughHosts maps SNI → upstream "addr:port". FIRST-WRITER-WINS
 	// against both terminate hosts in `hosts` and other passthrough entries.
 	passthroughHosts map[string]string
 	// defaultForwardedFor and defaultCircuitBreaker are the proxy-wide
 	// switches, for a route that does not say its own. nil ⇒ none.
 	defaultForwardedFor, defaultCircuitBreaker *bool
-	sticky                                     bool
+	// defaultPassiveHealth is the proxy-wide `passive_health`. nil ⇒ none.
+	defaultPassiveHealth *passiveHealth
+	sticky               bool
 	// stickySecretFile is where the proxy mounts the signing key for sticky
 	// sessions. Empty, there is none and sticky sessions are not written.
 	stickySecretFile string
@@ -267,6 +294,10 @@ type renderModel struct {
 	// hostPageSet is the response page set each host chose, from the first
 	// object of its owner to ask (see claimResponsePages).
 	hostPageSet map[string]pageSetClaim
+	// hostTenantPages is the tenant ConfigMap each host chose, under the
+	// same rules; tenantPassed are the sets of those that passed their check.
+	hostTenantPages map[string]tenantClaim
+	tenantPassed    []passedTenantSet
 	// hostOwner is, by hostKey, the namespace of the first object to program
 	// a route on each host; settingSaid the refusals already told.
 	hostOwner   map[string]string
@@ -512,6 +543,7 @@ func (m *renderModel) addCert(host, stem, ns, name string, from client.Object) {
 	if host != "" {
 		if _, ok := m.hostCert[host]; !ok {
 			m.hostCert[host] = stem
+			m.noteHostSource(host, from)
 		}
 	}
 }
@@ -555,6 +587,7 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		passiveHealth:    a.passiveHealth,
 		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
 		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
@@ -562,6 +595,7 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		redirectStatus:   a.redirectStatus,
 		redirectLocation: a.redirectLocation,
 		upstreamTLS:      a.upstreamTLSCfg(),
+		from:             a.from,
 	}
 	m.hosts[host][path] = rc
 	if a.sticky {
@@ -901,6 +935,7 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		passiveHealth:    a.passiveHealth,
 		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
 		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
@@ -909,6 +944,7 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		redirectLocation: a.redirectLocation,
 		matchExpr:        pathRegexExpr(regex),
 		upstreamTLS:      a.upstreamTLSCfg(),
+		from:             a.from,
 	}
 	m.hosts[host][key] = rc
 	if a.sticky {
@@ -1177,6 +1213,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	s.upstreamTLS = parseUpstreamTLS(ann)
 	s.hsts = parseHSTS(ann)
 	s.pageSet = strings.TrimSpace(ann[annPrefix+"response-pages"])
+	s.tenantPages = strings.TrimSpace(ann[annPrefix+"response-pages-configmap"])
 
 	// backend-protocol: HTTPS ⇒ TLS to upstream. synapse-compat key
 	// first, then nginx-compat.
@@ -1231,6 +1268,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("idle-timeout"); ok {
 		s.idleTimeout = parseUint(v)
 	}
+	s.passiveHealth, s.passiveHealthRefused = parsePassiveHealth(ann)
 	// proxy-body-size: per-route 413 cap (synapse enforces in synapse-proxy).
 	// synapse-compat key first, then the nginx-compat key as a fallback so
 	// existing ingress-nginx annotations migrate cleanly.
@@ -1357,6 +1395,9 @@ func renderUpstreamsV2(m *renderModel) string {
 	if m.hsts != nil {
 		writeHSTS(&b, "", *m.hsts)
 	}
+	if m.defaultPassiveHealth != nil {
+		writePassiveHealth(&b, "", *m.defaultPassiveHealth)
+	}
 	if t := m.defaultTLS; t != nil {
 		b.WriteString("upstream_tls:\n")
 		writeUpstreamTLSFields(&b, "  ", t)
@@ -1409,6 +1450,8 @@ func renderUpstreamsV2(m *renderModel) string {
 			if set := m.pages.set(c.set); set != nil {
 				writeHostResponsePages(&b, "    ", set)
 			}
+		} else if ts := m.tenantSetFor(h); ts != nil && len(ts.Set.Sets) > 0 {
+			writeHostResponsePages(&b, "    ", &ts.Set.Sets[0])
 		}
 		paths := m.hosts[h]
 		pathKeys := make([]string, 0, len(paths))
@@ -1532,6 +1575,7 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 			fmt.Fprintf(b, "          idle: %d\n", *rc.idleTimeout)
 		}
 	}
+	writePassiveHealth(b, "        ", rc.passiveHealth)
 	if len(rc.reqHeaders) > 0 || len(rc.respHeaders) > 0 {
 		b.WriteString("        headers:\n")
 		if len(rc.reqHeaders) > 0 {
@@ -1630,4 +1674,54 @@ func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bo
 		}
 	}
 	return forwardedFor, circuitBreaker, refused
+}
+
+// parsePassiveHealth reads the passive-health annotations. A value that is not
+// an integer in range is left out and named in refused, as `key: "value"`.
+func parsePassiveHealth(ann map[string]string) (p passiveHealth, refused []string) {
+	for _, k := range []struct {
+		key      string
+		min, max int64
+		dst      **int32
+	}{
+		{"passive-health-max-connect-failures", 0, math.MaxInt32, &p.maxConnectFailures},
+		{"passive-health-ejection-seconds", 1, 86400, &p.ejectionSeconds},
+	} {
+		v, ok := ann[annPrefix+k.key]
+		if !ok {
+			continue
+		}
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= k.min && n <= k.max {
+			n32 := int32(n)
+			*k.dst = &n32
+		} else {
+			refused = append(refused, fmt.Sprintf("%s%s: %q", annPrefix, k.key, v))
+		}
+	}
+	return p, refused
+}
+
+// passiveHealth is a `passive_health` block of the routes file. A nil knob is
+// not written, so Synapse's own value (or the level above) holds. Synapse
+// takes the block at the top, on a host and on a route; write it with
+// writePassiveHealth at the indent of the level.
+type passiveHealth struct {
+	maxConnectFailures *int32
+	ejectionSeconds    *int32
+}
+
+func (p passiveHealth) empty() bool { return p.maxConnectFailures == nil && p.ejectionSeconds == nil }
+
+// writePassiveHealth writes p under indent, and nothing for an empty p.
+func writePassiveHealth(b *strings.Builder, indent string, p passiveHealth) {
+	if p.empty() {
+		return
+	}
+	fmt.Fprintf(b, "%spassive_health:\n", indent)
+	if p.maxConnectFailures != nil {
+		fmt.Fprintf(b, "%s  max_connect_failures: %d\n", indent, *p.maxConnectFailures)
+	}
+	if p.ejectionSeconds != nil {
+		fmt.Fprintf(b, "%s  ejection_secs: %d\n", indent, *p.ejectionSeconds)
+	}
 }

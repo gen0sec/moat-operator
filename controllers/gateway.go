@@ -140,9 +140,11 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 		}
 		matched++
 		a := parseAnnotations(rt.Annotations)
+		a.from = rt
 		r.reportRedirectCode(ctx, rt, a)
 		r.reportUpstreamTLS(ctx, rt, a)
 		r.reportRouteSwitches(ctx, rt, a)
+		r.reportPassiveHealth(ctx, rt, a)
 		r.reportHSTS(rt, a)
 		r.resolveUpstreamCA(ctx, m, rt, &a)
 		r.dropStickyWithoutKey(rt, &a)

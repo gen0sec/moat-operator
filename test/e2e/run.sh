@@ -7,6 +7,7 @@
 #                       into the cluster from the local Docker, and pulled
 #                       into that first if it is not there.
 #   E2E_RUN=REGEXP      run only the tests whose names match (go test -run)
+#   E2E_TIMEOUT         the go test timeout of the whole suite; 55m unless set
 #   E2E_KEEP=1          leave the cluster running afterwards
 #   E2E_K3S_IMAGE       the k3s image; cluster.sh has the default
 #   E2E_CLUSTER         the name of the cluster's container
@@ -23,6 +24,11 @@ export E2E_BACKEND_IMAGE="synapse-operator-e2e-backend:local"
 # The image config/manager.yaml runs.
 operator_image="synapse-operator:local"
 export E2E_OPERATOR_IMAGE="$operator_image"
+# The image of the pods that remove an agent's baseline file: the operator's
+# own default, under a name the cluster can run, because it cannot pull a
+# digest.
+cleanup_image="synapse-operator-e2e-cleanup:local"
+default_cleanup_image="$(sed -n 's/^const DefaultBaselineCleanupImage = "\(.*\)"$/\1/p' "$root/controllers/synapseagent_cleanup.go")"
 
 # The cluster has no credentials for a registry, so it can only run an image
 # by the name it was copied in under. Kubernetes pulls one tagged latest, or
@@ -48,6 +54,9 @@ echo "==> images"
 docker image inspect "$E2E_SYNAPSE_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$E2E_SYNAPSE_IMAGE"
 docker build --quiet --tag "$operator_image" "$root" >/dev/null
 docker build --quiet --tag "$E2E_BACKEND_IMAGE" "$here/backend" >/dev/null
+[ -n "$default_cleanup_image" ] || { echo "no DefaultBaselineCleanupImage in controllers/synapseagent_cleanup.go" >&2; exit 1; }
+docker image inspect "$default_cleanup_image" >/dev/null 2>&1 || docker pull --quiet "$default_cleanup_image" >/dev/null
+docker tag "$default_cleanup_image" "$cleanup_image"
 
 k() {
   kubectl --kubeconfig "$E2E_KUBECONFIG" "$@"
@@ -57,6 +66,7 @@ diagnostics() {
   echo "==> the cluster when the test failed" >&2
   {
     k get synapseproxies --all-namespaces --output wide
+    k get synapseagents --all-namespaces --output wide
     k get ingressclasses,ingresses,deployments,pods,services --all-namespaces --output wide
     k get events --all-namespaces --sort-by=.lastTimestamp | tail -n 60
     echo "--- operator"
@@ -97,7 +107,7 @@ finish() {
 }
 trap finish EXIT
 
-"$here/cluster.sh" load "$operator_image" "$E2E_BACKEND_IMAGE" "$E2E_SYNAPSE_IMAGE"
+"$here/cluster.sh" load "$operator_image" "$E2E_BACKEND_IMAGE" "$E2E_SYNAPSE_IMAGE" "$cleanup_image"
 
 # The Gateway API, before the operator starts: it looks for it once. k3s
 # installs the CRDs itself in some versions, from a job that may still be
@@ -131,4 +141,4 @@ export E2E_HTTP_ADDR E2E_HTTPS_ADDR
 cd "$root"
 # Well under the time a CI job is given, so that a run that hangs ends here,
 # with a stack and the cluster's state, and not when the job is cancelled.
-go test -tags e2e -count=1 -v -timeout 45m -run "${E2E_RUN:-.}" ./test/e2e/...
+go test -tags e2e -count=1 -v -timeout "${E2E_TIMEOUT:-55m}" -run "${E2E_RUN:-.}" ./test/e2e/...

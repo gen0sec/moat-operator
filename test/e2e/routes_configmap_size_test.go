@@ -58,6 +58,21 @@ func padIngress(i int) *networkingv1.Ingress {
 	return ing
 }
 
+// morePadIngress is count pad routes in one Ingress, so that they reach the
+// operator in one event. Created one by one, the first pads fit in what the
+// budget has left, and the operator writes them (and drops a CA once none
+// fit), which is a good render and not a refused one.
+func morePadIngress(name string, from, count int) *networkingv1.Ingress {
+	ing := padIngress(from)
+	ing.Name = name
+	for i := from + 1; i < from+count; i++ {
+		rule := *ing.Spec.Rules[0].DeepCopy()
+		rule.Host = fmt.Sprintf("pad%04d.e2e.test", i)
+		ing.Spec.Rules = append(ing.Spec.Rules, rule)
+	}
+	return ing
+}
+
 func cmSize(data map[string]string) int {
 	n := 0
 	for k, v := range data {
@@ -279,10 +294,8 @@ func TestRoutesConfigMapStaysUnderItsLimit(t *testing.T) {
 	})
 
 	step("routes alone over the budget fail the render and leave the ConfigMap as it was", func(t *testing.T) {
-		for i := sizePads; i < sizePads+sizeMorePad; i++ {
-			if err := fast.Create(c.ctx, padIngress(i)); err != nil {
-				t.Fatalf("create pad %d: %v", i, err)
-			}
+		if err := fast.Create(c.ctx, morePadIngress("pad-more", sizePads, sizeMorePad)); err != nil {
+			t.Fatalf("create the extra pads: %v", err)
 		}
 		eventually(t, afterASync, "the proxy says the routes are too large", func() string {
 			evs, err := c.eventsOn(proxyNamespace, proxyKey.Name, "RoutesNotRendered")

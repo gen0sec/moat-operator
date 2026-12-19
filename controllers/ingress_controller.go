@@ -97,6 +97,15 @@ type IngressReconciler struct {
 	// before anything is written. It is how a SynapseProxy's Gateways get
 	// into the same output as its Ingresses.
 	RenderExtra func(ctx context.Context, m *renderModel) error
+	// RoutesGate, when set, is asked before the routes ConfigMap is
+	// written. It returns true to hold the routes back: nothing is
+	// written, and the pods keep the routes they have.
+	RoutesGate func(ctx context.Context, c routesCandidate) (hold bool, err error)
+	// TenantPages, when set, admits the response pages that tenants keep in
+	// their own ConfigMaps. It runs once every claim is known, and leaves
+	// the sets that passed in m.tenantPassed. Without it the annotation that
+	// names such a ConfigMap is refused.
+	TenantPages func(ctx context.Context, m *renderModel) error
 	// HostOwnership gives a host to the namespace whose object claimed it
 	// first: another namespace's rule, server-alias or TLS host for it is
 	// left out and reported. Off, the first source in render order wins.
@@ -129,6 +138,8 @@ type IngressReconciler struct {
 	// DefaultForwardedFor and DefaultCircuitBreaker are the proxy-wide route
 	// switches. nil ⇒ none.
 	DefaultForwardedFor, DefaultCircuitBreaker *bool
+	// DefaultPassiveHealth is the proxy-wide passive_health. nil ⇒ none.
+	DefaultPassiveHealth *passiveHealth
 
 	// ResponsePages is the proxy-wide set of response pages, nil for none.
 	// Its files go into the routes ConfigMap beside the routes file.
@@ -310,6 +321,9 @@ type renderState struct {
 	// certsDone says the certificates were projected, which also tells of
 	// the ones that failed, so it is done in the first pass only.
 	certsDone bool
+	// certNames are the file names the projection left in the certificates
+	// Secret, for the routes check.
+	certNames []string
 }
 
 // renderPass is one render. It skips the CA files in ps.blocked, and adds the
@@ -338,6 +352,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 	r.resolveDefaultUpstreamTLS(ctx, m)
 	r.resolveDefaultHSTS(m)
 	m.defaultForwardedFor, m.defaultCircuitBreaker = r.DefaultForwardedFor, r.DefaultCircuitBreaker
+	m.defaultPassiveHealth = r.DefaultPassiveHealth
 	if r.usesConfigMapOutput() {
 		m.pages = r.ResponsePages
 		m.pageBytes = r.ResponsePages.size()
@@ -368,6 +383,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		matched++
 		matchedIngs = append(matchedIngs, ing)
 		a := parseAnnotations(ing.Annotations)
+		a.from = ing
 		r.dropStickyWithoutKey(ing, &a)
 		if a.sticky {
 			m.sticky = true
@@ -425,6 +441,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		r.reportRedirectCode(ctx, ing, a)
 		r.reportUpstreamTLS(ctx, ing, a)
 		r.reportRouteSwitches(ctx, ing, a)
+		r.reportPassiveHealth(ctx, ing, a)
 		r.reportHSTS(ing, a)
 		r.resolveUpstreamCA(ctx, m, ing, &a)
 		// spec.tls → project each Secret. Empty Hosts ⇒ the cert
@@ -481,7 +498,9 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 						"Ingress backend on passthrough host %q could not be resolved", host)
 					continue
 				}
-				if !m.addPassthroughHost(host, ptAddr) {
+				if m.addPassthroughHost(host, ptAddr) {
+					m.noteHostSource(host, ing)
+				} else {
 					logger.Info("passthrough host claim ignored (first-writer-wins)",
 						"host", host, "ingress", ing.Namespace+"/"+ing.Name)
 					mRouteConflicts.Inc()
@@ -603,6 +622,13 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 
 	m.holdOwnedHosts(logger)
 
+	if r.TenantPages != nil {
+		if err := r.TenantPages(ctx, m); err != nil {
+			mRenderErrTotal.Inc()
+			return false, 0, 0, err
+		}
+	}
+
 	// A solver that the file has no place for, now that every host is
 	// known.
 	for _, s := range m.solverSources {
@@ -640,6 +666,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 			return false, matched, len(m.hosts), cerr
 		}
 		ps.certsDone = true
+		ps.certNames = m.certNames
 	}
 
 	hosts, routes := 0, 0
@@ -654,6 +681,19 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		return false, matched, hosts, fmt.Errorf("read CA: %w", m.caErr)
 	}
 	yaml := renderUpstreamsV2(m)
+	var droppedTenants []*passedTenantSet
+	for r.usesConfigMapOutput() && len(yaml)+m.caBytes+m.pageBytes+m.tenantBytes() > maxRoutesConfigMapBytes {
+		// Tenant sets go before the global pages, the newest first.
+		ts := m.dropNewestTenantSet()
+		if ts == nil {
+			break
+		}
+		droppedTenants = append(droppedTenants, ts)
+		yaml = renderUpstreamsV2(m)
+	}
+	if m.pages != nil && len(droppedTenants) > 0 {
+		r.tenantSetsTooLarge(m, droppedTenants)
+	}
 	pageBytes := m.pageBytes
 	if r.usesConfigMapOutput() && pageBytes > 0 && len(yaml)+m.caBytes+pageBytes > maxRoutesConfigMapBytes {
 		// The pages go before any CA: a page change must not change which
@@ -681,7 +721,19 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		err     error
 	)
 	if r.usesConfigMapOutput() {
-		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pages.fileData())
+		if r.RoutesGate != nil {
+			files := map[string]string{}
+			maps.Copy(files, m.caFiles)
+			maps.Copy(files, m.pageFiles())
+			hold, gateErr := r.RoutesGate(ctx, routesCandidate{Upstreams: yaml, Files: files, Sticky: m.sticky, CertNames: slices.Clone(ps.certNames), Sources: m})
+			if gateErr != nil {
+				return false, matched, hosts, gateErr
+			}
+			if hold {
+				return false, matched, hosts, nil
+			}
+		}
+		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pageFiles())
 		if err != nil {
 			mRenderErrTotal.Inc()
 			return false, matched, hosts, fmt.Errorf("write configmap %s/%s: %w",
@@ -882,6 +934,17 @@ func (r *IngressReconciler) reportRouteSwitches(ctx context.Context, obj client.
 			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
 		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
 			"annotation %s is not true or false; the route keeps the default", refused)
+	}
+}
+
+// reportPassiveHealth says which passive-health annotations of obj cannot be
+// read. The route keeps the default for each.
+func (r *IngressReconciler) reportPassiveHealth(ctx context.Context, obj client.Object, a annSettings) {
+	for _, refused := range a.passiveHealthRefused {
+		ctrl.LoggerFrom(ctx).Info("passive health annotation ignored",
+			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
+			"annotation %s is not an integer in range; the route keeps the default", refused)
 	}
 }
 

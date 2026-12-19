@@ -161,6 +161,42 @@ func parseAcceptedResponsePages(cm *corev1.ConfigMap) (*responsePageSet, error) 
 	return set, nil
 }
 
+// loadResponsePage reads the files of one page from data, the keys of the
+// ConfigMap cm, into set.Files. Each file is checked against the size and
+// UTF-8 limits, and total counts the bytes of the set so far. where names the
+// page in messages, totalWhere names the set in the message about the total
+// limit, and scope is the middle of its file names.
+func loadResponsePage(data map[string][]byte, cm string, set *responsePageSet, total *int, where, totalWhere, scope, name string, spec *synapsev1alpha1.ResponsePage) (def responsePageDef, reason, message string) {
+	def = responsePageDef{Name: name, CSP: spec.CSP, DisableCSP: spec.DisableCSP}
+	for _, f := range []struct {
+		key, ext string
+		dst      *string
+	}{{spec.HTML, "html", &def.HTML}, {spec.JSON, "json", &def.JSON}, {spec.Text, "txt", &def.Text}} {
+		if f.key == "" {
+			continue
+		}
+		content, ok := data[f.key]
+		if !ok {
+			return def, ReasonResponsePagesKeyNotFound, fmt.Sprintf("%s: ConfigMap %q has no key %q", where, cm, f.key)
+		}
+		if len(content) > responsePageFileLimit {
+			return def, ReasonResponsePagesTooLarge, fmt.Sprintf("%s: key %q is %d KiB, over the limit of %d KiB per file",
+				where, f.key, (len(content)+1023)>>10, responsePageFileLimit>>10)
+		}
+		if !utf8.Valid(content) {
+			return def, ReasonResponsePagesInvalid, fmt.Sprintf("%s: key %q is not UTF-8 text", where, f.key)
+		}
+		*total += len(content)
+		if *total > responsePageTotalLimit {
+			return def, ReasonResponsePagesTooLarge, fmt.Sprintf("%s: the files are over %d KiB together", totalWhere, responsePageTotalLimit>>10)
+		}
+		file := fmt.Sprintf("%s%s.%s.%s", pageKeyPrefix, scope, name, f.ext)
+		set.Files[file] = content
+		*f.dst = file
+	}
+	return def, "", ""
+}
+
 // resolveResponsePages reads the ConfigMap of spec.responsePages, live, and
 // checks it can be served: the keys exist, a file and the set are under their
 // limits and every file is UTF-8. A reason other than "" is something the
@@ -180,37 +216,8 @@ func resolveResponsePages(ctx context.Context, configMaps client.Reader, proxy *
 	}
 	set = &responsePageSet{Files: map[string][]byte{}}
 	total := 0
-	// load reads the files of one page; where names it in messages, and
-	// scope is the middle of its file names.
-	load := func(where, scope string, name string, spec *synapsev1alpha1.ResponsePage) (def responsePageDef, reason, message string) {
-		def = responsePageDef{Name: name, CSP: spec.CSP, DisableCSP: spec.DisableCSP}
-		for _, f := range []struct {
-			key, ext string
-			dst      *string
-		}{{spec.HTML, "html", &def.HTML}, {spec.JSON, "json", &def.JSON}, {spec.Text, "txt", &def.Text}} {
-			if f.key == "" {
-				continue
-			}
-			content, ok := data[f.key]
-			if !ok {
-				return def, ReasonResponsePagesKeyNotFound, fmt.Sprintf("%s: ConfigMap %q has no key %q", where, cm, f.key)
-			}
-			if len(content) > responsePageFileLimit {
-				return def, ReasonResponsePagesTooLarge, fmt.Sprintf("%s: key %q is %d KiB, over the limit of %d KiB per file",
-					where, f.key, (len(content)+1023)>>10, responsePageFileLimit>>10)
-			}
-			if !utf8.Valid(content) {
-				return def, ReasonResponsePagesInvalid, fmt.Sprintf("%s: key %q is not UTF-8 text", where, f.key)
-			}
-			total += len(content)
-			if total > responsePageTotalLimit {
-				return def, ReasonResponsePagesTooLarge, fmt.Sprintf("spec.responsePages: the files are over %d KiB together", responsePageTotalLimit>>10)
-			}
-			file := fmt.Sprintf("%s%s.%s.%s", pageKeyPrefix, scope, name, f.ext)
-			set.Files[file] = content
-			*f.dst = file
-		}
-		return def, "", ""
+	load := func(where, scope, name string, spec *synapsev1alpha1.ResponsePage) (responsePageDef, string, string) {
+		return loadResponsePage(data, cm, set, &total, where, "spec.responsePages", scope, name, spec)
 	}
 	for _, pg := range responsePagesOf(rp.Block, rp.Deny, rp.Challenge, rp.ChallengeFailed, rp.RateLimited, rp.Error, rp.RequestError) {
 		def, reason, message := load("spec.responsePages."+pg.name, "global", pg.name, pg.spec)

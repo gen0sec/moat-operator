@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net/netip"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -38,6 +41,14 @@ const (
 	ConditionAvailable = "Available"
 	// ConditionReady is the summary: the spec as written is what runs.
 	ConditionReady = "Ready"
+	// ConditionRoutesValid says whether Synapse accepted the latest routes
+	// the proxy was given, for a proxy that sets spec.configCheck.routes.
+	ConditionRoutesValid = "RoutesValid"
+	// ConditionProxyProtocolTrusted is present, and False, while the PROXY
+	// protocol is on and the peers it trusts are missing or every peer.
+	ConditionProxyProtocolTrusted = "ProxyProtocolTrusted"
+	ReasonNoTrustedSources        = "NoTrustedSources"
+	ReasonTrustsEveryPeer         = "TrustsEveryPeer"
 
 	ReasonRendered          = "Rendered"
 	ReasonInvalidConfig     = "InvalidConfig"
@@ -58,6 +69,13 @@ const (
 	ReasonCheckPending        = "CheckPending"
 	ReasonCheckConfigNotRun   = "CheckConfigNotRun"
 	ReasonCheckImageNotPulled = "CheckImageNotPulled"
+	ReasonRoutesChecked       = "RoutesChecked"
+	// ReasonRoutesInUseRefused marks a refusal in status.routesCheck as one of
+	// the routes that are live, not of a candidate that was held.
+	ReasonRoutesInUseRefused = "RoutesInUseRefused"
+	// ReasonRoutesChangeRefused is the Warning on an Ingress or HTTPRoute
+	// whose change Synapse refused.
+	ReasonRoutesChangeRefused = "RoutesChangeRefused"
 )
 
 // proxyFieldOwner is the field manager the proxy's objects are applied as.
@@ -115,7 +133,11 @@ type proxyOutcome struct {
 	configValid metav1.Condition
 	ready       metav1.Condition
 	configHash  string
-	requeue     time.Duration
+	// recordProxyProtocol says that proxyProtocol, which may be nil, replaces
+	// the ProxyProtocolTrusted condition. A render that failed leaves it.
+	recordProxyProtocol bool
+	proxyProtocol       *metav1.Condition
+	requeue             time.Duration
 	// recordCheck says that configCheck, which may be nil, replaces
 	// status.configCheck.
 	recordCheck bool
@@ -205,6 +227,8 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionTrue, Reason: ReasonRendered,
 		Message: "spec renders to a Synapse configuration"}
 	o.configHash = cfg.Hash
+	o.recordProxyProtocol = true
+	o.proxyProtocol = proxyProtocolTrust(proxy.Spec.ProxyProtocol)
 
 	// Before the routes are looked at: the routes file names the key's path,
 	// and the pods mount the key from their first start.
@@ -568,6 +592,30 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
 	}
+	var trustEvent, trustMessage string
+	if o.recordProxyProtocol {
+		previous := meta.FindStatusCondition(status.Conditions, ConditionProxyProtocolTrusted)
+		if c := o.proxyProtocol; c != nil {
+			// The event follows the transition into a state, which the
+			// condition remembers across an operator upgrade.
+			if previous == nil || previous.Status != c.Status || previous.Reason != c.Reason {
+				trustEvent, trustMessage = "ProxyProtocolUntrusted", c.Message
+				if c.Reason == ReasonTrustsEveryPeer {
+					trustEvent = "ProxyProtocolTrustsAll"
+				}
+			}
+			c.ObservedGeneration = proxy.Generation
+			meta.SetStatusCondition(&status.Conditions, *c)
+		} else {
+			meta.RemoveStatusCondition(&status.Conditions, ConditionProxyProtocolTrusted)
+		}
+	}
+	if c := routesCheckValid(proxy.Spec.ConfigCheck, status.RoutesCheck); c != nil {
+		c.ObservedGeneration = proxy.Generation
+		meta.SetStatusCondition(&status.Conditions, *c)
+	} else {
+		meta.RemoveStatusCondition(&status.Conditions, ConditionRoutesValid)
+	}
 
 	// The running pods are reported whatever the outcome: an invalid spec
 	// does not stop what is already there.
@@ -612,7 +660,14 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 	}
 
 	// A patch with nothing in it changes nothing on the server.
-	return r.Status().Patch(ctx, proxy, client.MergeFrom(before))
+	if err := r.Status().Patch(ctx, proxy, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	// After the write: the condition it saved is what stops a repeat.
+	if trustEvent != "" && r.Recorder != nil {
+		r.Recorder.Event(proxy, corev1.EventTypeWarning, trustEvent, trustMessage)
+	}
+	return nil
 }
 
 // serviceAddresses returns where the Service can be reached: its
@@ -759,7 +814,9 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// Named explicitly: the route controller is also `For` this kind.
 		Named("synapse-proxy").
 		// Only the spec: this controller's own status writes are not news.
-		For(&synapsev1alpha1.SynapseProxy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// The route controller's verdict on the routes is the exception: this
+		// controller turns it into a condition.
+		For(&synapsev1alpha1.SynapseProxy{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, routesCheckChanged()))).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
@@ -910,24 +967,68 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		}}},
 		Mounts: []corev1.VolumeMount{{Name: "config", MountPath: proxyConfigDir, ReadOnly: true}},
 		Companion: func(m metav1.ObjectMeta) client.Object {
-			model := newRenderModel()
-			model.pages = pages
+			hostSets := map[string]string{}
 			// The check reads the sets as a host chooses them.
 			for _, set := range pagesSets(pages) {
-				host := set.Name + ".check.invalid"
-				model.hosts[host] = map[string]*routeCfg{}
-				if model.hostPageSet == nil {
-					model.hostPageSet = map[string]pageSetClaim{}
-				}
-				model.hostPageSet[host] = pageSetClaim{set: set.Name}
+				hostSets[set.Name+".check.invalid"] = set.Name
 			}
-			data := pages.fileData()
-			if data == nil {
-				data = map[string]string{}
-			}
-			data[UpstreamsKey] = renderUpstreamsV2(model)
+			data := stubRoutesData(pages, hostSets)
 			return &corev1.ConfigMap{ObjectMeta: m, Data: data}
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
 	}
+}
+
+// stubRoutesData is the data of a stub routes ConfigMap: the template files of
+// pages and a routes file with no certificates, no sticky key and no paths.
+// hostSets maps a host to the name of the set of pages it chooses.
+func stubRoutesData(pages *responsePageSet, hostSets map[string]string) map[string]string {
+	model := newRenderModel()
+	model.pages = pages
+	for host, set := range hostSets {
+		model.hosts[host] = map[string]*routeCfg{}
+		if model.hostPageSet == nil {
+			model.hostPageSet = map[string]pageSetClaim{}
+		}
+		model.hostPageSet[host] = pageSetClaim{set: set}
+	}
+	data := pages.fileData()
+	if data == nil {
+		data = map[string]string{}
+	}
+	data[UpstreamsKey] = renderUpstreamsV2(model)
+	return data
+}
+
+// routesCheckChanged passes an update that changes status.routesCheck.
+func routesCheckChanged() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*synapsev1alpha1.SynapseProxy)
+			n, ok2 := e.ObjectNew.(*synapsev1alpha1.SynapseProxy)
+			return ok1 && ok2 && !reflect.DeepEqual(o.Status.RoutesCheck, n.Status.RoutesCheck)
+		},
+	}
+}
+
+// proxyProtocolTrust is the ProxyProtocolTrusted condition for a spec, or nil
+// when there is nothing to say.
+func proxyProtocolTrust(pp *synapsev1alpha1.ProxyProtocolSpec) *metav1.Condition {
+	if pp == nil || !pp.Enabled {
+		return nil
+	}
+	if len(pp.TrustedSources) == 0 {
+		return &metav1.Condition{Type: ConditionProxyProtocolTrusted, Status: metav1.ConditionFalse, Reason: ReasonNoTrustedSources,
+			Message: "spec.proxyProtocol.enabled is true and trustedSources is empty: Synapse 0.8.11 and newer ignores the PROXY protocol header from every peer, so the proxy sees the load balancer's address. Set spec.proxyProtocol.trustedSources."}
+	}
+	for _, entry := range pp.TrustedSources {
+		if prefix, err := netip.ParsePrefix(entry); err == nil && prefix.Bits() == 0 {
+			return &metav1.Condition{Type: ConditionProxyProtocolTrusted, Status: metav1.ConditionFalse, Reason: ReasonTrustsEveryPeer,
+				Message: fmt.Sprintf("spec.proxyProtocol.trustedSources has %q, which trusts every peer: any client can forge its address with a PROXY protocol header", entry)}
+		}
+	}
+	return nil
 }

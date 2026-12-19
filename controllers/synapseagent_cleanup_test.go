@@ -256,7 +256,7 @@ func TestAgentCleanup_PathIsTheDefaultOrTheValidatedHostPath(t *testing.T) {
 		wantArgs  []string
 	}{
 		"default":     {"", "/var/lib/synapse-operator/agents", []string{"-rf", "--", "NS/NAME"}},
-		"custom path": {"/var/lib/edge/baseline", "/var/lib/edge/baseline", []string{"-f", "--", "edge-baseline.bin"}},
+		"custom path": {"/var/lib/edge/baseline", "/var/lib/edge/baseline", []string{"-f", "--", "edge-baseline.bin", "edge-baseline.bin.udp"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newCleanupEnv(t)
@@ -725,5 +725,19 @@ func TestAgentCleanup_PendingJobsAreDroppedWhenTheDeleteGivesUp(t *testing.T) {
 	}
 	if n := len(e.cleanupJobs()); n != 0 {
 		t.Errorf("%d pending Jobs left to run after the delete gave up", n)
+	}
+}
+
+// On the default path the Job removes the agent's whole directory, which holds
+// both files; the UDP file is the baseline file with .udp added to its name.
+func TestAgentCleanup_DefaultPathCoversTheUDPFile(t *testing.T) {
+	if baselineFileUDP != baselineFile+".udp" {
+		t.Fatalf("UDP file %q is not %q plus .udp", baselineFileUDP, baselineFile)
+	}
+	agent := &synapsev1alpha1.SynapseAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "name"}}
+	baselineOpts(true, true, "")(&agent.Spec)
+	pod := buildCleanupJob(agent, "node-a", testCleanupImage).Spec.Template.Spec
+	if got, want := pod.Containers[0].Args, []string{"-rf", "--", "ns/name"}; !slices.Equal(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
 	}
 }

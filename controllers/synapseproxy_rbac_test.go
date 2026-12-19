@@ -698,6 +698,40 @@ func (s *proxyStory) run() bool {
 		return false
 	}
 
+	// A route names a ConfigMap of tenant pages, which the operator keeps a
+	// ledger of; the switch goes off, and the ledger with it.
+	s.create(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: "tenant"},
+		Data:       map[string]string{"block.html": "<p>x</p>"},
+	})
+	s.create(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: "pages"},
+		Data:       map[string]string{"block.html": "<p>global</p>"},
+	})
+	change(s.t, s.k8s, edge, func() {
+		edge.Spec.ConfigCheck = &synapsev1alpha1.ConfigCheckSpec{Routes: true, Policy: synapsev1alpha1.ConfigCheckRequired}
+		edge.Spec.ResponsePages = &synapsev1alpha1.ResponsePagesSpec{
+			ConfigMapRef:          synapsev1alpha1.ObjectNameReference{Name: "pages"},
+			Block:                 &synapsev1alpha1.ResponsePage{HTML: "block.html"},
+			AllowTenantConfigMaps: true,
+		}
+	})
+	change(s.t, s.k8s, ing, func() {
+		ing.Annotations = map[string]string{"synapse.gen0sec.com/response-pages-configmap": "tenant"}
+	})
+	if !s.wait("the tenant pages have a ledger", func() string { return get("edge-tenant-pages", &corev1.ConfigMap{}) }) {
+		return false
+	}
+	change(s.t, s.k8s, edge, func() { edge.Spec.ResponsePages.AllowTenantConfigMaps = false })
+	if !s.wait("the ledger is removed with the switch", func() string {
+		if err := s.k8s.Get(s.ctx, client.ObjectKey{Namespace: s.ns, Name: "edge-tenant-pages"}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+			return fmt.Sprintf("the ledger is still there (%v)", err)
+		}
+		return ""
+	}) {
+		return false
+	}
+
 	// The certificate is renewed.
 	if reason := get("shop-tls", tls); reason != "" {
 		s.t.Fatal(reason)

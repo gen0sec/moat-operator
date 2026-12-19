@@ -987,6 +987,21 @@ spec:
                         x-kubernetes-list-type: atomic
                     type: object
                 type: object
+              clientIPHeader:
+                description: |-
+                  ClientIPHeader names a request header that carries the client's address
+                  alone, set by a balancer or CDN in front of the proxy (CF-Connecting-IP,
+                  True-Client-IP, X-Real-IP). It takes Synapse 0.8.11 or newer, which no
+                  longer believes those headers unless one is named here. The header is
+                  believed only when the connecting peer is in trustedProxies, it appears
+                  once and its value is one IP address; otherwise the X-Forwarded-For
+                  chain decides. Set it only when every trusted proxy in front overwrites
+                  that header: one that passes it through lets a client choose its own
+                  address. It must be a valid HTTP header name, and X-Forwarded-For is
+                  refused.
+                maxLength: 256
+                minLength: 1
+                type: string
               config:
                 description: |-
                   Config holds Synapse settings the fields above do not model, in the
@@ -1010,6 +1025,14 @@ spec:
                     - Required
                     - "Off"
                     type: string
+                  routes:
+                    description: |-
+                      Routes also checks every change to the routes the proxy is given from
+                      its Ingresses and Gateways, with the same policy, before the routes
+                      reach the proxy's pods. Only a SynapseProxy reads it. A routes change
+                      then takes a few seconds longer to apply, and a pod that checks it
+                      mounts the sticky signing key when the routes use sticky sessions.
+                    type: boolean
                 type: object
               excludeTags:
                 description: ExcludeTags drop the rules with a matching tag. Same
@@ -1176,6 +1199,24 @@ spec:
               logging:
                 description: Logging configures the proxy's own logs.
                 properties:
+                  accessLog:
+                    description: AccessLog samples the access-log records the local
+                      sinks write.
+                    properties:
+                      alwaysKeepErrors:
+                        description: |-
+                          AlwaysKeepErrors writes every record with a status of 400 to 599
+                          whatever the sample rate. Empty leaves Synapse's default, true.
+                        type: boolean
+                      sampleRate:
+                        description: |-
+                          SampleRate is the share of records written, as a decimal from 0 to 1
+                          ("0.1" keeps one in ten). Empty leaves Synapse's default of 1, which
+                          writes every record.
+                        maxLength: 32
+                        pattern: ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$
+                        type: string
+                    type: object
                   level:
                     description: Level is the minimum severity logged. Empty leaves
                       Synapse's default.
@@ -1186,6 +1227,19 @@ spec:
                     - debug
                     - trace
                     type: string
+                  redactQueryParams:
+                    description: |-
+                      RedactQueryParams lists the query parameter names whose values are
+                      logged as [REDACTED], compared case-insensitively. Unset keeps Synapse's
+                      built-in list (api_key, token, password, secret, signature, session and
+                      similar). A list replaces the built-in one, and an empty list turns
+                      masking off. It takes Synapse 0.8.11 or newer.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 256
+                    type: array
                 type: object
               nodeSelector:
                 additionalProperties:
@@ -1235,6 +1289,25 @@ spec:
                     maximum: 60000
                     minimum: 1
                     type: integer
+                  trustedSources:
+                    description: |-
+                      TrustedSources are the peers whose PROXY protocol header the proxy
+                      accepts: IP addresses or CIDRs. Synapse 0.8.11 and newer ignores the
+                      header from every other peer, and with an empty list from all of them,
+                      so the proxy then sees the load balancer's address. Set the addresses
+                      of the load balancers that sit in front of the proxy. Setting it needs
+                      enabled. The list is not taken from trustedProxies: that one names the
+                      layer 7 hops that forward a client address, this one the layer 4 peers
+                      that send the header.
+                      An entry with prefix length 0 (0.0.0.0/0 or ::/0) is accepted but trusts
+                      every peer, so any client can forge its address: the proxy reports it in
+                      the ProxyProtocolTrusted condition and a ProxyProtocolTrustsAll event.
+                    items:
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: set
                 required:
                 - enabled
                 type: object
@@ -1310,6 +1383,17 @@ spec:
                   come from a ConfigMap; the operator checks them with the proxy's own
                   image before the proxy serves them. It takes Synapse 0.8.10 or newer.
                 properties:
+                  allowTenantConfigMaps:
+                    description: |-
+                      AllowTenantConfigMaps lets a route name a ConfigMap of its own
+                      namespace with the annotation
+                      synapse.gen0sec.com/response-pages-configmap. Its templates are read
+                      from the fixed keys <page>.<html|json|txt> (block, deny, challenge,
+                      challenge_failed, rate_limited, error, request_error), at most 64 KiB
+                      in all. Synapse checks each set in a Job of its own, and a set is used
+                      only once that check has passed, whatever the policy. It needs
+                      spec.configCheck.routes: true and a policy other than Off.
+                    type: boolean
                   block:
                     description: Block is the page of a request the WAF blocks.
                     properties:
@@ -1933,6 +2017,29 @@ spec:
                       origin then sees what the client chose to send. Synapse's WAF and
                       access log still read the header. It takes Synapse 0.8.10 or newer.
                     type: boolean
+                  passiveHealth:
+                    description: |-
+                      PassiveHealth sets how a server that keeps failing to connect is
+                      passed over, for every route. Unset, Synapse's own default holds: 3
+                      connect failures in a row, then 30 seconds out. It takes Synapse
+                      0.8.11 or newer.
+                    properties:
+                      ejectionSeconds:
+                        description: |-
+                          EjectionSeconds is how long a passed-over server is skipped, in seconds.
+                          Synapse refuses more than a day.
+                        format: int32
+                        maximum: 86400
+                        minimum: 1
+                        type: integer
+                      maxConnectFailures:
+                        description: |-
+                          MaxConnectFailures is how many connect failures in a row pass a
+                          server over. 0 turns passive health off.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                    type: object
                 type: object
               server:
                 description: Server tunes the embedded pingora server.
@@ -1972,7 +2079,7 @@ spec:
                   workStealing:
                     description: |-
                       WorkStealing lets a service thread run the tasks of another. Unset
-                      leaves Synapse's default (true).
+                      leaves Synapse's default: true before 0.8.11, false from 0.8.11.
                     type: boolean
                 type: object
               service:
@@ -2252,6 +2359,16 @@ spec:
                     - medium
                     type: string
                 type: object
+              tlsHandshakeTimeoutMs:
+                description: |-
+                  TLSHandshakeTimeoutMs bounds how long a TLS handshake on a terminating
+                  listener may take, in milliseconds. A client that stalls longer is
+                  closed. It takes Synapse 0.8.11 or newer. Empty leaves Synapse's default
+                  of 10000.
+                format: int32
+                maximum: 60000
+                minimum: 100
+                type: integer
               tolerations:
                 description: Tolerations are the taints the proxy pods tolerate.
                 items:
@@ -2341,6 +2458,12 @@ spec:
                 reached on the node''s own ports'
               rule: '!has(self.hostNetwork) || !self.hostNetwork || !has(self.service)
                 || !has(self.service.type) || self.service.type == ''ClusterIP'''
+            - message: 'allowTenantConfigMaps needs configCheck.routes: true and a
+                policy other than Off'
+              rule: '!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps)
+                || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck)
+                && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy)
+                || self.configCheck.policy != ''Off''))'
           status:
             description: SynapseProxyStatus is the observed state of a SynapseProxy.
             properties:
@@ -2456,6 +2579,38 @@ spec:
                 description: Replicas is the number of proxy pods.
                 format: int32
                 type: integer
+              routesCheck:
+                description: |-
+                  RoutesCheck is the last finished check of a routes change. It is only
+                  set while spec.configCheck.routes is true.
+                properties:
+                  hash:
+                    description: |-
+                      Hash identifies what was checked: the image and the routes. A result
+                      holds only for it.
+                    type: string
+                  message:
+                    description: |-
+                      Message is what Synapse said when it refused the routes, or why they
+                      are held.
+                    type: string
+                  reason:
+                    description: |-
+                      Reason says why routes without a verdict are held. On a refusal it is
+                      RoutesInUseRefused when the routes refused are the ones in use.
+                    type: string
+                  result:
+                    description: |-
+                      Result is what the check concluded. It is empty while the routes are
+                      held without a verdict: Reason then says why.
+                    enum:
+                    - Passed
+                    - Failed
+                    - NotRun
+                    type: string
+                required:
+                - hash
+                type: object
               selector:
                 description: |-
                   Selector is the label selector of the proxy pods, in the string form

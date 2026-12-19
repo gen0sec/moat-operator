@@ -859,6 +859,58 @@ func TestSynapseProxy_RouteDefaults(t *testing.T) {
 	}
 }
 
+// passiveHealth is stored, and its bounds are those Synapse accepts.
+func TestSynapseProxy_RouteDefaultsPassiveHealth(t *testing.T) {
+	ok := map[string]*v1alpha1.PassiveHealthSpec{
+		"both":          {MaxConnectFailures: ptr.To(int32(5)), EjectionSeconds: ptr.To(int32(60))},
+		"zero failures": {MaxConnectFailures: ptr.To(int32(0))},
+		"one second":    {EjectionSeconds: ptr.To(int32(1))},
+		"a day":         {EjectionSeconds: ptr.To(int32(86400))},
+		"empty":         {},
+	}
+	for name, want := range ok {
+		t.Run("accepts "+name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = &v1alpha1.RouteDefaultsSpec{PassiveHealth: want}
+			if err := k8s.Create(context.Background(), p); err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			defer func() { _ = k8s.Delete(context.Background(), p) }()
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			g := got.Spec.RouteDefaults.PassiveHealth
+			if g == nil {
+				t.Fatal("passiveHealth was not stored")
+			}
+			same := func(a, b *int32) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+			if !same(g.MaxConnectFailures, want.MaxConnectFailures) || !same(g.EjectionSeconds, want.EjectionSeconds) {
+				t.Errorf("stored %+v, want %+v", g, want)
+			}
+		})
+	}
+	bad := map[string]*v1alpha1.PassiveHealthSpec{
+		"negative failures": {MaxConnectFailures: ptr.To(int32(-1))},
+		"zero seconds":      {EjectionSeconds: ptr.To(int32(0))},
+		"over a day":        {EjectionSeconds: ptr.To(int32(86401))},
+	}
+	for name, spec := range bad {
+		t.Run("refuses "+name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = &v1alpha1.RouteDefaultsSpec{PassiveHealth: spec}
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("error is not Invalid: %v", err)
+			}
+		})
+	}
+}
+
 func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
 	return &v1alpha1.SnippetPhase{ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap}, Keys: keys}
 }
@@ -975,4 +1027,56 @@ func TestSynapseProxy_ResponsePages(t *testing.T) {
 			mustCreate(t, p)
 		})
 	}
+}
+
+func withTenantPages(rc *v1alpha1.ConfigCheckSpec) *v1alpha1.SynapseProxy {
+	p := validProxy()
+	p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{HTML: "block.html"})
+	p.Spec.ResponsePages.AllowTenantConfigMaps = true
+	p.Spec.ConfigCheck = rc
+	return p
+}
+
+func TestSynapseProxy_AcceptsTenantConfigMapsWithRoutesChecked(t *testing.T) {
+	for name, rc := range map[string]*v1alpha1.ConfigCheckSpec{
+		"the default policy": {Routes: true},
+		"IfPossible":         {Routes: true, Policy: v1alpha1.ConfigCheckIfPossible},
+		"Required":           {Routes: true, Policy: v1alpha1.ConfigCheckRequired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustCreate(t, withTenantPages(rc))
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsTenantConfigMapsWithoutARoutesCheck(t *testing.T) {
+	const want = "allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
+	for name, rc := range map[string]*v1alpha1.ConfigCheckSpec{
+		"no configCheck":           nil,
+		"routes unset":             {},
+		"routes false":             {Routes: false, Policy: v1alpha1.ConfigCheckRequired},
+		"policy Off":               {Routes: true, Policy: v1alpha1.ConfigCheckOff},
+		"routes unset, policy Off": {Policy: v1alpha1.ConfigCheckOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := withTenantPages(rc)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted, want it rejected")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), want) {
+				t.Errorf("error does not mention %q:\n%v", want, err)
+			}
+			if strings.Contains(err.Error(), "evaluating rule") {
+				t.Errorf("rejected by a CEL evaluation error, not by the rule:\n%v", err)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_TenantConfigMapsOffNeedsNoRoutesCheck(t *testing.T) {
+	p := withTenantPages(nil)
+	p.Spec.ResponsePages.AllowTenantConfigMaps = false
+	mustCreate(t, p)
 }

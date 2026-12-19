@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	checkForLabel      = "synapse.gen0sec.com/check-for"
-	reasonCheckFailed  = "CheckConfigFailed"
-	reasonCheckNotRun  = "CheckConfigNotRun"
-	reasonCheckPending = "CheckPending"
-	reasonCheckPull    = "CheckImageNotPulled"
+	checkForLabel       = "synapse.gen0sec.com/check-for"
+	reasonCheckFailed   = "CheckConfigFailed"
+	reasonChangeRefused = "RoutesChangeRefused"
+	reasonCheckNotRun   = "CheckConfigNotRun"
+	reasonCheckPending  = "CheckPending"
+	reasonCheckPull     = "CheckImageNotPulled"
 )
 
 // startCheckedProxy makes the namespaces and a proxy of the given spec, with

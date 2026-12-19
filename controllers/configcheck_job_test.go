@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	kptr "k8s.io/utils/ptr"
@@ -363,5 +364,55 @@ func TestJobChecker_AnOwnJobTheCacheCannotSeeIsReplaced(t *testing.T) {
 	}
 	if got := e.job().Annotations[checkKeyAnnotation]; got != e.in.Key() {
 		t.Errorf("the Job that is there has key %q, want %q", got, e.in.Key())
+	}
+}
+
+func TestJobChecker_ScopesDoNotReplaceEachOther(t *testing.T) {
+	e := newJobCheckerEnv(t)
+	e.check()
+	configJob := e.job()
+
+	routes := e.in
+	routes.Part = proxyPartRoutesCheck
+	routes.ConfigHash = "routes"
+	if _, err := e.jc.Check(e.ctx, routes); err != nil {
+		t.Fatal(err)
+	}
+	routesJob, companion := buildCheckJob(routes)
+	if routesJob.Name == configJob.Name {
+		t.Fatalf("both scopes name their Job %s", routesJob.Name)
+	}
+	if got := routesJob.Labels[proxyPartLabel]; got != proxyPartRoutesCheck {
+		t.Errorf("routes Job part = %q", got)
+	}
+	if got := companion.GetLabels()[proxyPartLabel]; got != proxyPartRoutesCheck {
+		t.Errorf("routes companion part = %q", got)
+	}
+	if !e.jobExists() {
+		t.Error("a routes check replaced the config check of the same owner")
+	}
+
+	// A newer config check drops the older one of its own scope only.
+	e.in.ConfigHash = "newer"
+	e.check()
+	if err := e.c.Get(e.ctx, client.ObjectKeyFromObject(routesJob), &batchv1.Job{}); err != nil {
+		t.Errorf("a config check replaced the routes check of the same owner: %v", err)
+	}
+	if err := e.c.Get(e.ctx, client.ObjectKeyFromObject(configJob), &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the older config check stands: %v", err)
+	}
+}
+
+func TestCheckJobSelector_AdmitsEveryScopeAndNothingElse(t *testing.T) {
+	sel := CheckJobSelector()
+	for part, want := range map[string]bool{
+		proxyPartCheck: true, proxyPartRoutesCheck: true, proxyPartCleanup: false, proxyPartConfig: false,
+	} {
+		if got := sel.Matches(labels.Set{proxyPartLabel: part}); got != want {
+			t.Errorf("part %q: matches = %v, want %v", part, got, want)
+		}
+	}
+	if sel.Matches(labels.Set{}) {
+		t.Error("an unlabelled Job matches")
 	}
 }

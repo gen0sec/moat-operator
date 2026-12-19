@@ -2,8 +2,11 @@ package controllers
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -75,6 +78,11 @@ type SynapseRouteReconciler struct {
 	Reader client.Reader
 	// Clock is where "now" comes from. nil ⇒ time.Now.
 	Clock func() time.Time
+	// Checker runs the checks of the routes of a proxy that sets
+	// spec.configCheck.routes. nil ⇒ none is run.
+	Checker Checker
+	// NoJobs says the operator may not use Jobs, so they are not watched.
+	NoJobs bool
 }
 
 func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -139,6 +147,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if d := proxy.Spec.RouteDefaults; d != nil {
 		render.DefaultForwardedFor, render.DefaultCircuitBreaker = d.ForwardedFor, d.CircuitBreaker
+		if ph := d.PassiveHealth; ph != nil {
+			render.DefaultPassiveHealth = &passiveHealth{maxConnectFailures: ph.MaxConnectFailures, ejectionSeconds: ph.EjectionSeconds}
+		}
 	}
 	if proxy.Spec.ResponsePages != nil {
 		if render.ResponsePages, err = r.acceptedResponsePages(ctx, &proxy); err != nil {
@@ -173,6 +184,22 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return lookups()
 		}
 	}
+	var gate *routesGate
+	if cc := proxy.Spec.ConfigCheck; cc != nil && cc.Routes && r.Checker != nil && checkPolicy(cc) != synapsev1alpha1.ConfigCheckOff {
+		gate = &routesGate{client: r.Client, checker: r.Checker, recorder: r.Recorder, proxy: &proxy, policy: checkPolicy(cc)}
+		render.RoutesGate = gate.Check
+	}
+	var tenants *tenantStep
+	if pages := proxy.Spec.ResponsePages; pages != nil && pages.AllowTenantConfigMaps && gate != nil {
+		var reader client.Reader = r.Client
+		if r.Reader != nil {
+			reader = r.Reader
+		}
+		tenants = &tenantStep{client: r.Client, reader: reader, checker: r.Checker, recorder: r.Recorder, proxy: &proxy}
+		render.TenantPages = tenants.Run
+	} else if err := r.dropTenantPages(ctx, &proxy); err != nil {
+		return ctrl.Result{}, err
+	}
 	var claimsNotRecorded bool
 	if _, _, _, err = render.renderCounting(ctx, new(int), &claimsNotRecorded); err != nil {
 		// It is retried, but until it succeeds the proxy serves the routes
@@ -183,9 +210,21 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
+	if err := r.recordRoutesCheck(ctx, &proxy, gate); apierrors.IsConflict(err) {
+		// The proxy was read from before a newer verdict. The next
+		// reconcile reads the fresh one.
+		return ctrl.Result{Requeue: true}, nil
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+	r.warnRefusedObjects(&proxy, gate)
 	if r.GatewayAPI {
 		// After the routes are written: a status that says programmed is
-		// about what the proxy has been given.
+		// about what the proxy has been given. While they are held, only
+		// what has no status yet gets one, and it says nothing is programmed.
+		if gate != nil && gate.Held {
+			gatewayStatus = heldGatewayStatuses(gatewayIn, gatewayStatus)
+		}
 		if err := r.writeGatewayStatuses(ctx, gatewayIn, gatewayStatus); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -199,7 +238,75 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
-	return ctrl.Result{}, nil
+	var wait time.Duration
+	if gate != nil {
+		wait = gate.Requeue
+	}
+	if tenants != nil && tenants.Requeue > 0 && (wait == 0 || tenants.Requeue < wait) {
+		wait = tenants.Requeue
+	}
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// dropTenantPages removes what tenant ConfigMaps left behind once they are
+// switched off: the ledger and the check Jobs.
+func (r *SynapseRouteReconciler) dropTenantPages(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy) error {
+	if err := deleteTenantLedger(ctx, r.Client, proxy); err != nil {
+		return err
+	}
+	if r.NoJobs {
+		return nil
+	}
+	var jobs batchv1.JobList
+	if err := r.List(ctx, &jobs, client.InNamespace(proxy.Namespace), client.MatchingLabels{proxyPartLabel: proxyPartTenantPagesCheck, checkForLabel: proxy.Name}); err != nil {
+		return err
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		if !metav1.IsControlledBy(j, proxy) {
+			continue
+		}
+		if err := r.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordRoutesCheck writes the verdict on the routes to status.routesCheck,
+// the only part of the status this controller writes. The proxy controller
+// turns it into a condition. A verdict stays while the routes it is about
+// are held, and goes when they are not. The patch carries the resourceVersion
+// proxy was read at, so a stale read cannot overwrite a newer verdict: it
+// fails with a Conflict.
+func (r *SynapseRouteReconciler) recordRoutesCheck(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, gate *routesGate) error {
+	want := proxy.Status.RoutesCheck
+	switch {
+	case gate == nil:
+		want = nil
+	case gate.Record:
+		want = gate.Status
+	}
+	if reflect.DeepEqual(want, proxy.Status.RoutesCheck) {
+		return nil
+	}
+	before := proxy.DeepCopy()
+	proxy.Status.RoutesCheck = want
+	return r.Status().Patch(ctx, proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// warnRefusedObjects tells each object whose change Synapse refused. It says
+// which of the object's hosts, and where the reason is: the check's own text
+// can name other tenants, so it stays on the proxy.
+func (r *SynapseRouteReconciler) warnRefusedObjects(proxy *synapsev1alpha1.SynapseProxy, gate *routesGate) {
+	if r.Recorder == nil || gate == nil {
+		return
+	}
+	for _, b := range gate.Blamed {
+		r.Recorder.Eventf(b.obj, corev1.EventTypeWarning, ReasonRoutesChangeRefused,
+			"Synapse refused a change to the routes of %s, and they are not live. See the %s condition of SynapseProxy %s/%s",
+			strings.Join(b.hosts, ", "), ConditionRoutesValid, proxy.Namespace, proxy.Name)
+	}
 }
 
 // sweepGateways is sweepGatewayStatuses where the Gateway API is served.
@@ -321,6 +428,9 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return false
 	})
 
+	if err := r.indexTenantPages(mgr); err != nil {
+		return err
+	}
 	b := ctrl.NewControllerManagedBy(mgr).
 		// Named explicitly: the proxy's own controller is also `For` this kind.
 		Named("synapse-proxy-routes").
@@ -328,12 +438,24 @@ func (r *SynapseRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The outputs: put back what someone edited or deleted.
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Secret{}).
+		// A tenant edits its page set where the proxy does not own it. Only
+		// the metadata is watched: the set is read when it is rendered. A
+		// resync repeats an object unchanged, so only a new resourceVersion
+		// counts. A tenant can drive these reconciles by editing its
+		// ConfigMap, but no more than it can by editing its Ingress, which
+		// everyProxy watches; an unchanged render writes nothing.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.tenantPageReaders), builder.OnlyMetadata,
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&networkingv1.Ingress{}, everyProxy).
 		Watches(&networkingv1.IngressClass{}, everyProxy).
 		// Backend addresses, and the address of the proxy's own Service.
 		Watches(&corev1.Service{}, everyProxy).
 		// Certificate issuance and renewal, and a CA changing.
 		Watches(&corev1.Secret{}, everyProxy, builder.WithPredicates(tlsSecrets))
+	if !r.NoJobs {
+		// A check that ends is news: the routes it held may now be written.
+		b = b.Owns(&batchv1.Job{})
+	}
 	if r.GatewayAPI {
 		// What is written to them is their status, which is not a reason
 		// to look at them again.

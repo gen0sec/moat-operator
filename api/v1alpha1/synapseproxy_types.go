@@ -48,6 +48,7 @@ type SynapseProxyList struct {
 // SynapseProxySpec is the desired state of a SynapseProxy.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.hostNetwork) || !self.hostNetwork || !has(self.service) || !has(self.service.type) || self.service.type == 'ClusterIP'",message="hostNetwork needs a Service of type ClusterIP: the pods are reached on the node's own ports"
+// +kubebuilder:validation:XValidation:rule="!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps) || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck) && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy) || self.configCheck.policy != 'Off'))",message="allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
 type SynapseProxySpec struct {
 	// Image is the Synapse container image, tag or digest included. It has
 	// to be Synapse 0.8.9 or newer: older releases do not read the listeners
@@ -138,6 +139,32 @@ type SynapseProxySpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
 	TrustedProxies []string `json:"trustedProxies,omitempty"`
+
+	// ClientIPHeader names a request header that carries the client's address
+	// alone, set by a balancer or CDN in front of the proxy (CF-Connecting-IP,
+	// True-Client-IP, X-Real-IP). It takes Synapse 0.8.11 or newer, which no
+	// longer believes those headers unless one is named here. The header is
+	// believed only when the connecting peer is in trustedProxies, it appears
+	// once and its value is one IP address; otherwise the X-Forwarded-For
+	// chain decides. Set it only when every trusted proxy in front overwrites
+	// that header: one that passes it through lets a client choose its own
+	// address. It must be a valid HTTP header name, and X-Forwarded-For is
+	// refused.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ClientIPHeader string `json:"clientIPHeader,omitempty"`
+
+	// TLSHandshakeTimeoutMs bounds how long a TLS handshake on a terminating
+	// listener may take, in milliseconds. A client that stalls longer is
+	// closed. It takes Synapse 0.8.11 or newer. Empty leaves Synapse's default
+	// of 10000.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=100
+	// +kubebuilder:validation:Maximum=60000
+	TLSHandshakeTimeoutMs *int32 `json:"tlsHandshakeTimeoutMs,omitempty"`
 
 	// ProxyProtocol makes the proxy read a PROXY protocol header (v1 or v2) at
 	// the start of every connection, before the TLS handshake. Turn it on when
@@ -322,6 +349,24 @@ type ProxyProtocolSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=60000
 	TimeoutMs *int32 `json:"timeoutMs,omitempty"`
+
+	// TrustedSources are the peers whose PROXY protocol header the proxy
+	// accepts: IP addresses or CIDRs. Synapse 0.8.11 and newer ignores the
+	// header from every other peer, and with an empty list from all of them,
+	// so the proxy then sees the load balancer's address. Set the addresses
+	// of the load balancers that sit in front of the proxy. Setting it needs
+	// enabled. The list is not taken from trustedProxies: that one names the
+	// layer 7 hops that forward a client address, this one the layer 4 peers
+	// that send the header.
+	// An entry with prefix length 0 (0.0.0.0/0 or ::/0) is accepted but trusts
+	// every peer, so any client can forge its address: the proxy reports it in
+	// the ProxyProtocolTrusted condition and a ProxyProtocolTrustsAll event.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	TrustedSources []string `json:"trustedSources,omitempty"`
 }
 
 // ProxyServerSpec tunes the embedded pingora server (proxy.server in Synapse).
@@ -340,7 +385,7 @@ type ProxyServerSpec struct {
 	Threads *intstr.IntOrString `json:"threads,omitempty"`
 
 	// WorkStealing lets a service thread run the tasks of another. Unset
-	// leaves Synapse's default (true).
+	// leaves Synapse's default: true before 0.8.11, false from 0.8.11.
 	//
 	// +optional
 	WorkStealing *bool `json:"workStealing,omitempty"`
@@ -369,6 +414,43 @@ type LoggingSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum=error;warn;info;debug;trace
 	Level string `json:"level,omitempty"`
+
+	// RedactQueryParams lists the query parameter names whose values are
+	// logged as [REDACTED], compared case-insensitively. Unset keeps Synapse's
+	// built-in list (api_key, token, password, secret, signature, session and
+	// similar). A list replaces the built-in one, and an empty list turns
+	// masking off. It takes Synapse 0.8.11 or newer.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	RedactQueryParams *[]string `json:"redactQueryParams,omitempty"`
+
+	// AccessLog samples the access-log records the local sinks write.
+	//
+	// +optional
+	AccessLog *AccessLogSpec `json:"accessLog,omitempty"`
+}
+
+// AccessLogSpec samples the access log on the local sinks: stdout, the log
+// file, syslog and CEF. It does not touch what goes to the platform. Synapse
+// reads it at start. It takes Synapse 0.8.11 or newer.
+type AccessLogSpec struct {
+	// SampleRate is the share of records written, as a decimal from 0 to 1
+	// ("0.1" keeps one in ten). Empty leaves Synapse's default of 1, which
+	// writes every record.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?|\.[0-9]+)$`
+	SampleRate string `json:"sampleRate,omitempty"`
+
+	// AlwaysKeepErrors writes every record with a status of 400 to 599
+	// whatever the sample rate. Empty leaves Synapse's default, true.
+	//
+	// +optional
+	AlwaysKeepErrors *bool `json:"alwaysKeepErrors,omitempty"`
 }
 
 // PlatformSpec connects the proxy to the Gen0Sec platform.
@@ -425,6 +507,33 @@ type RouteDefaultsSpec struct {
 	//
 	// +optional
 	CircuitBreaker *bool `json:"circuitBreaker,omitempty"`
+
+	// PassiveHealth sets how a server that keeps failing to connect is
+	// passed over, for every route. Unset, Synapse's own default holds: 3
+	// connect failures in a row, then 30 seconds out. It takes Synapse
+	// 0.8.11 or newer.
+	//
+	// +optional
+	PassiveHealth *PassiveHealthSpec `json:"passiveHealth,omitempty"`
+}
+
+// PassiveHealthSpec is the proxy-wide passive health of the back-end servers.
+// An unset field leaves Synapse's own default.
+type PassiveHealthSpec struct {
+	// MaxConnectFailures is how many connect failures in a row pass a
+	// server over. 0 turns passive health off.
+	//
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxConnectFailures *int32 `json:"maxConnectFailures,omitempty"`
+
+	// EjectionSeconds is how long a passed-over server is skipped, in seconds.
+	// Synapse refuses more than a day.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	EjectionSeconds *int32 `json:"ejectionSeconds,omitempty"`
 }
 
 // HSTSSpec is the proxy-wide Strict-Transport-Security policy.
@@ -506,6 +615,18 @@ type ResponsePagesSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	Sets []ResponsePageSet `json:"sets,omitempty"`
+
+	// AllowTenantConfigMaps lets a route name a ConfigMap of its own
+	// namespace with the annotation
+	// synapse.gen0sec.com/response-pages-configmap. Its templates are read
+	// from the fixed keys <page>.<html|json|txt> (block, deny, challenge,
+	// challenge_failed, rate_limited, error, request_error), at most 64 KiB
+	// in all. Synapse checks each set in a Job of its own, and a set is used
+	// only once that check has passed, whatever the policy. It needs
+	// spec.configCheck.routes: true and a policy other than Off.
+	//
+	// +optional
+	AllowTenantConfigMaps bool `json:"allowTenantConfigMaps,omitempty"`
 }
 
 // ResponsePageSet is a named set of pages.
@@ -641,6 +762,12 @@ type SynapseProxyStatus struct {
 	//
 	// +optional
 	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
+
+	// RoutesCheck is the last finished check of a routes change. It is only
+	// set while spec.configCheck.routes is true.
+	//
+	// +optional
+	RoutesCheck *RoutesCheckStatus `json:"routesCheck,omitempty"`
 
 	// Replicas is the number of proxy pods.
 	//

@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,6 +30,12 @@ import (
 
 const (
 	proxyPartCheck = "check"
+	// proxyPartRoutesCheck is the scope of the checks of a routes file. A
+	// proxy has one check of each scope at a time.
+	proxyPartRoutesCheck = "routes-check"
+	// proxyPartTenantPagesCheck is the scope of the checks of tenant page
+	// sets. A proxy has one such check at a time.
+	proxyPartTenantPagesCheck = "tenant-pages-check"
 	// checkForLabel names the proxy a check belongs to. It is not proxyLabel:
 	// the workload's selector and Service select on that one.
 	checkForLabel = "synapse.gen0sec.com/check-for"
@@ -59,11 +67,15 @@ type checkInput struct {
 	// its kind.
 	Owner client.Object
 	Kind  string
+	// Part is the scope of the check, which is proxyPartCheck when empty.
+	Part  string
 	Image string
 	// ConfigHash is what the check is valid for, besides the image.
 	ConfigHash string
 	// APIKey is only used to redact it from messages.
 	APIKey string
+	// Redact are more values to drop from what Synapse says.
+	Redact []string
 	Policy synapsev1alpha1.ConfigCheckPolicy
 
 	ImagePullSecrets []corev1.LocalObjectReference
@@ -100,6 +112,34 @@ type checkInput struct {
 	// CompanionVolume and CompanionMountPath say where it is mounted.
 	CompanionVolume    string
 	CompanionMountPath string
+	// CompanionViews mount the companion once more, each showing only the
+	// keys it lists.
+	CompanionViews []companionView
+}
+
+// companionView is a second mount of the companion that maps some of its
+// keys to other file names.
+type companionView struct {
+	Volume    string
+	MountPath string
+	Items     []corev1.KeyToPath
+}
+
+// CheckJobSelector selects the Jobs of every check scope: the operator's
+// cache of Jobs holds those and no others.
+func CheckJobSelector() labels.Selector {
+	req, err := labels.NewRequirement(proxyPartLabel, selection.In, []string{proxyPartCheck, proxyPartRoutesCheck, proxyPartTenantPagesCheck})
+	if err != nil {
+		panic(err)
+	}
+	return labels.NewSelector().Add(*req)
+}
+
+func (in checkInput) part() string {
+	if in.Part == "" {
+		return proxyPartCheck
+	}
+	return in.Part
 }
 
 // Key identifies a check. A check is valid for one image and one config.
@@ -121,6 +161,12 @@ func checkName(in checkInput) string {
 		id = hex.EncodeToString(sum[:])
 	}
 	suffix := "-chk-" + id[:8]
+	switch in.part() {
+	case proxyPartRoutesCheck:
+		suffix = "-rchk-" + id[:8]
+	case proxyPartTenantPagesCheck:
+		suffix = "-tchk-" + id[:8]
+	}
 	name := in.Owner.GetName()
 	if over := len(name) + len(suffix) - 63; over > 0 {
 		name = name[:len(name)-over]
@@ -133,7 +179,7 @@ func checkName(in checkInput) string {
 func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	name := checkName(in)
 	podLabels := map[string]string{
-		proxyPartLabel:                 proxyPartCheck,
+		proxyPartLabel:                 in.part(),
 		checkForLabel:                  in.Owner.GetName(),
 		"app.kubernetes.io/managed-by": "synapse-operator",
 	}
@@ -164,6 +210,20 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 		source.Secret = &corev1.SecretVolumeSource{SecretName: name}
 	default:
 		source.ConfigMap = &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name}}
+	}
+	mounts := append(slices.Clone(in.Mounts),
+		corev1.VolumeMount{Name: in.CompanionVolume, MountPath: in.CompanionMountPath, ReadOnly: true})
+	volumes := append(slices.Clone(in.Volumes), corev1.Volume{Name: in.CompanionVolume, VolumeSource: source})
+	for _, view := range in.CompanionViews {
+		vs := source.DeepCopy()
+		switch {
+		case vs.Secret != nil:
+			vs.Secret.Items = slices.Clone(view.Items)
+		case vs.ConfigMap != nil:
+			vs.ConfigMap.Items = slices.Clone(view.Items)
+		}
+		mounts = append(mounts, corev1.VolumeMount{Name: view.Volume, MountPath: view.MountPath, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: view.Volume, VolumeSource: *vs})
 	}
 	job := &batchv1.Job{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
@@ -202,10 +262,9 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 							SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 						},
 						TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-						VolumeMounts: append(slices.Clone(in.Mounts),
-							corev1.VolumeMount{Name: in.CompanionVolume, MountPath: in.CompanionMountPath, ReadOnly: true}),
+						VolumeMounts:             mounts,
 					}},
-					Volumes: append(slices.Clone(in.Volumes), corev1.Volume{Name: in.CompanionVolume, VolumeSource: source}),
+					Volumes: volumes,
 				},
 			},
 		},
@@ -248,7 +307,7 @@ type Checker interface {
 
 // checkVerdict reads the Job and its pods. Exit 0 passes and exit 1 is a
 // refusal; every other outcome says nothing about the config.
-func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey string) checkResult {
+func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, redact ...string) checkResult {
 	var pulling string
 	for _, pod := range pods {
 		for _, cs := range pod.Status.ContainerStatuses {
@@ -257,7 +316,7 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey str
 				case 0:
 					return checkResult{State: checkPassed}
 				case 1:
-					msg := checkMessage(t.Message, apiKey)
+					msg := checkMessage(t.Message, redact...)
 					if msg == "" {
 						msg = "synapse --check-config exited 1"
 					}
@@ -301,7 +360,13 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey str
 
 // checkMessage keeps the error lines of what Synapse printed, drops the API
 // key and caps the result.
-func checkMessage(raw, apiKey string) string {
+func checkMessage(raw string, redact ...string) string {
+	// Before the lines are split: a binary key can hold a newline.
+	for _, v := range redact {
+		if v != "" {
+			raw = strings.ReplaceAll(raw, v, "[redacted]")
+		}
+	}
 	var keep []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -310,9 +375,6 @@ func checkMessage(raw, apiKey string) string {
 		}
 	}
 	msg := strings.Join(keep, "\n")
-	if apiKey != "" {
-		msg = strings.ReplaceAll(msg, apiKey, "[redacted]")
-	}
 	if len(msg) > checkMessageMax {
 		msg = msg[:checkMessageMax]
 		for !utf8.ValidString(msg) {
@@ -372,7 +434,7 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 			own = append(own, pods.Items[i])
 		}
 	}
-	res := checkVerdict(live, own, c.now(), in.APIKey)
+	res := checkVerdict(live, own, c.now(), append([]string{in.APIKey}, in.Redact...)...)
 	switch res.State {
 	case checkPending:
 		// The candidate is made after the Job, from this pass's data. When a
@@ -491,7 +553,7 @@ func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, comp
 	// One that an older check of this owner left goes, and the next pass
 	// makes ours.
 	ref := metav1.GetControllerOf(existing)
-	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == proxyPartCheck &&
+	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == companion.GetLabels()[proxyPartLabel] &&
 		existing.GetLabels()[checkForLabel] == companion.GetLabels()[checkForLabel] {
 		return "", client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
 	}
@@ -543,7 +605,7 @@ func companionHash(o client.Object) string {
 func (c *jobChecker) dropOlder(ctx context.Context, in checkInput, keep string) error {
 	jobs := &batchv1.JobList{}
 	if err := c.Client.List(ctx, jobs, client.InNamespace(in.Owner.GetNamespace()),
-		client.MatchingLabels{proxyPartLabel: proxyPartCheck, checkForLabel: in.Owner.GetName()}); err != nil {
+		client.MatchingLabels{proxyPartLabel: in.part(), checkForLabel: in.Owner.GetName()}); err != nil {
 		return err
 	}
 	for i := range jobs.Items {

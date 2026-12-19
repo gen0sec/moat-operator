@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -103,6 +104,8 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"proxy.tls_grade", "use spec.tls.grade"},
 	{"proxy.trusted_proxies", "use spec.trustedProxies"},
 	{"proxy.protocol", "use spec.proxyProtocol"},
+	{"proxy.client_ip_header", "use spec.clientIPHeader"},
+	{"proxy.tls_handshake_timeout_ms", "use spec.tlsHandshakeTimeoutMs"},
 	{"proxy.server.threads", "use spec.server.threads"},
 	{"proxy.server.work_stealing", "use spec.server.workStealing"},
 	{"proxy.server.upstream_keepalive_pool_size", "use spec.server.upstreamKeepalivePoolSize"},
@@ -110,6 +113,9 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"tags", "use spec.tags"},
 	{"exclude_tags", "use spec.excludeTags"},
 	{"logging.level", "use spec.logging.level"},
+	{"logging.redact_query_params", "use spec.logging.redactQueryParams"},
+	{"logging.access_log.sample_rate", "use spec.logging.accessLog.sampleRate"},
+	{"logging.access_log.always_keep_errors", "use spec.logging.accessLog.alwaysKeepErrors"},
 	{"platform.api_key", "use spec.platform.apiKeySecretRef"},
 	// Aliases Synapse accepts for the two sections above. Beside the
 	// operator's own `proxy` and `platform` they would be a duplicate key.
@@ -142,6 +148,48 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	for i, entry := range spec.TrustedProxies {
 		if !isAddressOrPrefix(entry) {
 			errs = append(errs, field.Invalid(specPath.Child("trustedProxies").Index(i), entry, "must be an IP address or a CIDR"))
+		}
+	}
+
+	if name := spec.ClientIPHeader; name != "" {
+		if msg := clientIPHeaderProblem(name); msg != "" {
+			errs = append(errs, field.Invalid(specPath.Child("clientIPHeader"), name, msg))
+		}
+	}
+
+	if ms := spec.TLSHandshakeTimeoutMs; ms != nil && (*ms < minTLSHandshakeTimeoutMs || *ms > maxTLSHandshakeTimeoutMs) {
+		errs = append(errs, field.Invalid(specPath.Child("tlsHandshakeTimeoutMs"), *ms,
+			fmt.Sprintf("must be between %d and %d (milliseconds)", minTLSHandshakeTimeoutMs, maxTLSHandshakeTimeoutMs)))
+	}
+
+	var sampleRate float64
+	if lg := spec.Logging; lg != nil {
+		if names := lg.RedactQueryParams; names != nil {
+			for i, name := range *names {
+				if strings.TrimSpace(name) == "" {
+					errs = append(errs, field.Invalid(specPath.Child("logging", "redactQueryParams").Index(i), name,
+						"must not be blank: Synapse drops a blank name, so it would only look like a mask"))
+				}
+			}
+		}
+		if al := lg.AccessLog; al != nil && al.SampleRate != "" {
+			rate, msg := parseSampleRate(al.SampleRate)
+			if msg != "" {
+				errs = append(errs, field.Invalid(specPath.Child("logging", "accessLog", "sampleRate"), al.SampleRate, msg))
+			}
+			sampleRate = rate
+		}
+	}
+
+	if pp := spec.ProxyProtocol; pp != nil && len(pp.TrustedSources) > 0 {
+		at := specPath.Child("proxyProtocol", "trustedSources")
+		if !pp.Enabled {
+			errs = append(errs, field.Forbidden(at, "needs spec.proxyProtocol.enabled: true"))
+		}
+		for i, entry := range pp.TrustedSources {
+			if !isAddressOrPrefix(entry) {
+				errs = append(errs, field.Invalid(at.Index(i), entry, "must be an IP address or a CIDR"))
+			}
 		}
 	}
 
@@ -220,10 +268,19 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	if len(spec.TrustedProxies) > 0 {
 		setConfig(cfg, "proxy.trusted_proxies", spec.TrustedProxies)
 	}
+	if spec.ClientIPHeader != "" {
+		setConfig(cfg, "proxy.client_ip_header", spec.ClientIPHeader)
+	}
+	if ms := spec.TLSHandshakeTimeoutMs; ms != nil {
+		setConfig(cfg, "proxy.tls_handshake_timeout_ms", int64(*ms))
+	}
 	if pp := spec.ProxyProtocol; pp != nil {
 		setConfig(cfg, "proxy.protocol.enabled", pp.Enabled)
 		if pp.Enabled && pp.TimeoutMs != nil {
 			setConfig(cfg, "proxy.protocol.timeout_ms", int64(*pp.TimeoutMs))
+		}
+		if len(pp.TrustedSources) > 0 {
+			setConfig(cfg, "proxy.protocol.trusted_sources", slices.Clone(pp.TrustedSources))
 		}
 	}
 	if threads, ok := serverThreads(spec); ok {
@@ -256,8 +313,21 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		}
 		setSnippetSettings(cfg, snippetSettings(sn.SnippetSettings, sn.AccessByAxon, sn.FlowByAxon))
 	}
-	if spec.Logging != nil && spec.Logging.Level != "" {
-		setConfig(cfg, "logging.level", spec.Logging.Level)
+	if lg := spec.Logging; lg != nil {
+		if lg.Level != "" {
+			setConfig(cfg, "logging.level", lg.Level)
+		}
+		if names := lg.RedactQueryParams; names != nil {
+			setConfig(cfg, "logging.redact_query_params", append([]string{}, *names...))
+		}
+		if al := lg.AccessLog; al != nil {
+			if al.SampleRate != "" {
+				setConfig(cfg, "logging.access_log.sample_rate", sampleRate)
+			}
+			if al.AlwaysKeepErrors != nil {
+				setConfig(cfg, "logging.access_log.always_keep_errors", *al.AlwaysKeepErrors)
+			}
+		}
 	}
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
@@ -560,4 +630,45 @@ func isAddressOrPrefix(s string) bool {
 	// Synapse does not parse an address with a zone, such as fe80::1%eth0.
 	addr, err := netip.ParseAddr(s)
 	return err == nil && addr.Zone() == ""
+}
+
+// clientIPHeaderProblem says why Synapse refuses name as proxy.client_ip_header,
+// or returns "" when it accepts it. Synapse takes any HTTP header name (an
+// RFC 7230 token, whatever its case) except X-Forwarded-For.
+func clientIPHeaderProblem(name string) string {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return "must be a valid HTTP header name"
+		}
+	}
+	if strings.EqualFold(name, "X-Forwarded-For") {
+		return "X-Forwarded-For is walked as a chain and is not a single-IP header"
+	}
+	return ""
+}
+
+const (
+	minTLSHandshakeTimeoutMs = 100
+	maxTLSHandshakeTimeoutMs = 60000
+)
+
+// sampleRatePattern is a plain decimal: no sign, exponent, hex, separator,
+// NaN or Inf.
+var sampleRatePattern = regexp.MustCompile(`^([0-9]+(\.[0-9]+)?|\.[0-9]+)$`)
+
+// parseSampleRate reads logging.access_log.sample_rate, which Synapse takes
+// in 0.0 to 1.0. It returns why s is refused, or "".
+func parseSampleRate(s string) (float64, string) {
+	if !sampleRatePattern.MatchString(s) {
+		return 0, "must be a decimal number from 0 to 1, such as 0.1"
+	}
+	rate, err := strconv.ParseFloat(s, 64)
+	if err != nil || rate < 0 || rate > 1 {
+		return 0, "must be between 0 and 1"
+	}
+	return rate, ""
 }

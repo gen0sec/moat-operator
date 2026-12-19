@@ -82,6 +82,12 @@ const (
 	// steps can be over in a second.
 	soon       = 2 * time.Minute
 	afterASync = 5 * time.Minute
+	// How long a namespace of the last test is given to go. Its proxy pods
+	// take up to 45 s to stop (a 15 s preStop, then the grace period), and
+	// k3s's ServiceLB puts a finalizer on every LoadBalancer Service that is
+	// only removed once its load-balancer pods are gone. A namespace has been
+	// seen Terminating for over two minutes, so this is longer than soon.
+	teardown = 6 * time.Minute
 )
 
 var proxyKey = types.NamespacedName{Namespace: proxyNamespace, Name: "edge"}
@@ -186,7 +192,7 @@ func (c *cluster) clear(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, soon, "what an earlier run left is removed", func() string {
+	took := eventually(t, teardown, "what an earlier run left is removed", func() string {
 		for _, obj := range leftovers {
 			if err := c.k8s.Get(c.ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
 				return fmt.Sprintf("%T %s is still there (%v)", obj, obj.GetName(), err)
@@ -194,6 +200,7 @@ func (c *cluster) clear(t *testing.T) {
 		}
 		return ""
 	})
+	t.Logf("what an earlier run left was removed after %s", took)
 }
 
 // backend is a Deployment of the test's HTTP server and the Service in front
@@ -293,6 +300,8 @@ type answer struct {
 	header http.Header
 	// served is the certificate the server presented, over TLS.
 	served []byte
+	// body is the response's body, at most 64 KiB of it.
+	body string
 }
 
 // get sends one request for host through the load balancer, on a connection
@@ -336,8 +345,9 @@ func (c *cluster) requestWith(method, scheme, host, path string, headers http.He
 		return answer{}, err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_, _ = io.Copy(io.Discard, resp.Body)
-	a := answer{status: resp.StatusCode, backend: resp.Header.Get("X-Backend"), header: resp.Header}
+	a := answer{status: resp.StatusCode, backend: resp.Header.Get("X-Backend"), header: resp.Header, body: string(body)}
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		a.served = resp.TLS.PeerCertificates[0].Raw
 	}
@@ -1246,10 +1256,14 @@ func TestSynapseProxy(t *testing.T) {
 			}
 		}
 
+		// Synapse 0.8.11 answers 400 to a PROXY header from a peer that is
+		// not trusted, so the test's own peer is. This suite needs 0.8.11
+		// or newer.
+		peer := c.peerAddress(t, shopHost)
 		before := c.deployment(t)
 		oldConfig, oldPods := configSecret(before), c.pods(t)
 		c.edit(t, func(s *synapsev1alpha1.SynapseProxySpec) {
-			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TimeoutMs: ptrTo(int32(2000))}
+			s.ProxyProtocol = &synapsev1alpha1.ProxyProtocolSpec{Enabled: true, TimeoutMs: ptrTo(int32(2000)), TrustedSources: []string{peer + "/32"}}
 		})
 		eventually(t, afterASync, "a connection with a PROXY header is served", func() string {
 			if reason := c.rolledOut(oldConfig, oldPods); reason != "" {

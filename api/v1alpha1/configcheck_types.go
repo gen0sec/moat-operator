@@ -25,6 +25,15 @@ type ConfigCheckSpec struct {
 	// +kubebuilder:default=IfPossible
 	// +optional
 	Policy ConfigCheckPolicy `json:"policy,omitempty"`
+
+	// Routes also checks every change to the routes the proxy is given from
+	// its Ingresses and Gateways, with the same policy, before the routes
+	// reach the proxy's pods. Only a SynapseProxy reads it. A routes change
+	// then takes a few seconds longer to apply, and a pod that checks it
+	// mounts the sticky signing key when the routes use sticky sessions.
+	//
+	// +optional
+	Routes bool `json:"routes,omitempty"`
 }
 
 // ConfigCheckResult is what a finished check concluded.
@@ -58,4 +67,30 @@ type ConfigCheckStatus struct {
 	//
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
+}
+
+// RoutesCheckStatus is the last finished check of a routes file. Only the
+// routes controller writes it.
+type RoutesCheckStatus struct {
+	// Hash identifies what was checked: the image and the routes. A result
+	// holds only for it.
+	Hash string `json:"hash"`
+
+	// Result is what the check concluded. It is empty while the routes are
+	// held without a verdict: Reason then says why.
+	//
+	// +optional
+	Result ConfigCheckResult `json:"result,omitempty"`
+
+	// Reason says why routes without a verdict are held. On a refusal it is
+	// RoutesInUseRefused when the routes refused are the ones in use.
+	//
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message is what Synapse said when it refused the routes, or why they
+	// are held.
+	//
+	// +optional
+	Message string `json:"message,omitempty"`
 }

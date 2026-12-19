@@ -1079,6 +1079,14 @@ spec:
                     - Required
                     - "Off"
                     type: string
+                  routes:
+                    description: |-
+                      Routes also checks every change to the routes the proxy is given from
+                      its Ingresses and Gateways, with the same policy, before the routes
+                      reach the proxy's pods. Only a SynapseProxy reads it. A routes change
+                      then takes a few seconds longer to apply, and a pod that checks it
+                      mounts the sticky signing key when the routes use sticky sessions.
+                    type: boolean
                 type: object
               eastWest:
                 description: |-
@@ -1139,6 +1147,20 @@ spec:
                           delete goes through with a warning. The finalizer is released by the
                           operator only, so set this to false before turning the operator off.
                         type: boolean
+                      udp:
+                        description: |-
+                          UDP turns on learning of UDP edges. Synapse keeps them in a second file
+                          beside the baseline file, with .udp added to its name. Set, it needs
+                          Synapse 0.8.11 or newer. Unset renders nothing.
+                        properties:
+                          enabled:
+                            description: |-
+                              Enabled learns UDP edges between home hosts, as well as TCP ones. It
+                              takes effect only with the baseline enabled, and only at start.
+                            type: boolean
+                        required:
+                        - enabled
+                        type: object
                     required:
                     - enabled
                     type: object
