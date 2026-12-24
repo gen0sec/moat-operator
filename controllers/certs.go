@@ -40,8 +40,8 @@ const ingressCertsManagedLabel = "synapse.gen0sec.com/ingress-certs"
 // synapse's certificates directory as <stem>.crt / <stem>.key.
 //
 // synapse scans that dir for <stem>.crt+<stem>.key pairs and inotify-
-// hot-reloads on change (acme disabled ⇒ no SIGHUP / restart needed;
-// the cert watcher is independent of the upstreams reload). SNI then
+// hot-reloads on change (no SIGHUP or restart needed; the cert watcher
+// is independent of the upstreams reload). SNI then
 // resolves via upstreams_cert_map (the per-host `certificate:` we also
 // emit) then name_map exact (<host>.crt file-stem wins) then wildcard
 // (cert SAN) then default. The dir is OPERATOR-OWNED: files no longer
